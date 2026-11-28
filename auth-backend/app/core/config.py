@@ -65,6 +65,9 @@ class Settings(BaseSettings):
 
     ACCESS_TOKEN_EXPIRE_MINUTES: int = 15
     REFRESH_TOKEN_EXPIRE_DAYS: int = 14
+    # A refresh token presented again within this many seconds of its own rotation gets the SAME new token pair back
+    # (two tabs or two requests racing one session). After it, reuse follows the reuse-detection rules. 0 = off.
+    REFRESH_REPLAY_GRACE_SECONDS: int = 30
 
     # --- Rate limiting (login) ----------------------------------------------
     LOGIN_RATE_LIMIT_MAX_ATTEMPTS: int = 10

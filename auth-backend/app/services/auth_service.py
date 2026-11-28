@@ -27,6 +27,7 @@ from app.core.security import (
 )
 from app.core.session_revocation import is_session_revoked, revoke_user_sessions
 from app.models.refresh_token import RefreshToken
+from app.services import refresh_replay
 from app.models.tenant_membership import TenantMembership
 from app.models.tenant_namespace import TenantNamespace, normalize_slug
 from app.models.user import User, normalize_identifier
@@ -440,13 +441,20 @@ async def refresh(
         # is refused without rotating or revoking anything.
         logger.info("refresh.failed", reason="tenant_mismatch", jti=str(token_id))
         raise AuthenticationError("No active membership for the requested tenant")
-    result = await db.execute(select(RefreshToken).where(RefreshToken.id == token_id))
+    # Locked until this transaction ends: a second refresh of the same token waits here, then sees the first one's result.
+    result = await db.execute(
+        select(RefreshToken).where(RefreshToken.id == token_id).with_for_update().execution_options(populate_existing=True)
+    )
     row = result.scalar_one_or_none()
     if row is None:
         logger.warning("refresh.failed", reason="unknown_row", jti=str(token_id))
         raise AuthenticationError("Invalid refresh token")
 
     if row.revoked:
+        replayed = await _replay_within_grace(db, row, refresh_token, redis)
+        if replayed is not None:
+            return replayed
+
         # A token presented moments after its OWN rotation is not always
         # theft -- it's also what any OTHER tab/app sharing this session
         # looks like when it loses a race to rotate the same refresh
@@ -535,10 +543,45 @@ async def refresh(
     new_refresh_token = create_refresh_token(
         user_id=row.user_id, token_id=new_row.id, bound_tenant_id=bound_tenant_id,
     )
+    grace = settings.REFRESH_REPLAY_GRACE_SECONDS
+    if grace > 0:
+        row.replaced_by_id = new_row.id
+        row.replay_ciphertext = refresh_replay.seal(refresh_token, row.id, new_access_token, new_refresh_token)
+        row.replay_expires_at = now + timedelta(seconds=grace)
     await db.commit()
 
     logger.info("refresh.success", user_id=str(row.user_id))
     return new_access_token, new_refresh_token
+
+
+async def _replay_within_grace(
+    db: AsyncSession, row: RefreshToken, presented_token: str, redis: Redis | None,
+) -> tuple[str, str] | None:
+    """The pair this row's rotation issued, when the same token comes back within the grace window and that pair is still live.
+    None = no replay: the caller applies the reuse rules. An expired copy is cleared. The row is already locked by the caller."""
+    if row.replay_ciphertext is None:
+        return None
+    now = datetime.now(UTC)
+    if row.replay_expires_at is None or row.replay_expires_at <= now:
+        row.replay_ciphertext = None
+        await db.flush()
+        return None
+    successor = await db.get(RefreshToken, row.replaced_by_id) if row.replaced_by_id else None
+    if successor is None or successor.revoked or successor.expires_at <= now:
+        return None
+    user = await db.get(User, row.user_id)
+    if user is None or not user.is_active:
+        return None
+    if redis is not None and await is_session_revoked(
+        redis, user_id=str(row.user_id), issued_at=successor.created_at.timestamp(),
+    ):
+        return None
+    pair = refresh_replay.open_sealed(presented_token, row.id, row.replay_ciphertext)
+    if pair is None:
+        return None
+    await db.commit()  # ends the read transaction and releases the row lock; nothing was changed
+    logger.info("refresh.replayed_within_grace", user_id=str(row.user_id))
+    return pair
 
 
 async def logout(
