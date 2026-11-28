@@ -51,4 +51,8 @@ EXPOSE 8040
 HEALTHCHECK --interval=30s --timeout=10s --start-period=10s --retries=3 \
     CMD curl -f http://localhost:8040/health || exit 1
 
-CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8040", "--workers", "1"]
+# Workers from WEB_CONCURRENCY (uvicorn reads it). Refresh state is in Postgres and rate limits in Redis, so several
+# workers are safe. --proxy-headers takes the client address from X-Forwarded-For, but only from the proxies listed
+# in FORWARDED_ALLOW_IPS (uvicorn reads it; default 127.0.0.1): set it to the nginx address range of the deployment.
+ENV WEB_CONCURRENCY=2
+CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8040", "--proxy-headers"]

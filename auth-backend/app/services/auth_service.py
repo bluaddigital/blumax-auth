@@ -23,7 +23,7 @@ from app.core.security import (
     create_access_token,
     create_refresh_token,
     decode_token,
-    verify_password_constant_time,
+    verify_password_constant_time_async,
 )
 from app.core.session_revocation import is_session_revoked, revoke_user_sessions
 from app.models.refresh_token import RefreshToken
@@ -217,16 +217,22 @@ async def login(
             redis=redis,
         )
 
+    failure_key = _account_failure_key(None, identifier)
+    if await _account_failures(redis, failure_key) >= settings.LOGIN_ACCOUNT_FAILURE_LIMIT:
+        logger.info("login.failed", identifier=identifier, reason="account_throttled")
+        raise AccountLoginThrottledError("Too many failed login attempts; try again later")
+
     result = await db.execute(_legacy_user_stmt(identifier))
     user = result.scalar_one_or_none()
 
     # Constant-work password check regardless of whether `user` exists --
     # closes the timing side-channel found in the prior Core audit.
-    password_ok = verify_password_constant_time(
+    password_ok = await verify_password_constant_time_async(
         password, user.hashed_password if user is not None else None
     )
 
     if user is None or not password_ok:
+        await _record_account_failure(redis, failure_key)
         logger.info("login.failed", identifier=identifier, reason="invalid_credentials")
         raise AuthenticationError("Invalid credentials")
 
@@ -320,7 +326,7 @@ async def _login_in_tenant(
 
     # Same constant-work password check as the legacy path, whether or not
     # the tenant or the account exists.
-    password_ok = verify_password_constant_time(
+    password_ok = await verify_password_constant_time_async(
         password, user.hashed_password if user is not None else None
     )
     if user is None or not password_ok:

@@ -11,6 +11,7 @@ tenant/role/facility claims. Header carries `kid` (see app/core/keys.py).
 """
 from __future__ import annotations
 
+import asyncio
 import uuid
 from datetime import UTC, datetime, timedelta
 from typing import Any, Literal
@@ -53,6 +54,28 @@ def verify_password_constant_time(raw: str, hashed: str | None) -> bool:
     is_real_user = hashed is not None
     result = _pwd_context.verify(raw, hashed if is_real_user else _DUMMY_HASH)
     return result if is_real_user else False
+
+
+_hash_slots: asyncio.Semaphore | None = None
+
+
+def _slots() -> asyncio.Semaphore:
+    global _hash_slots
+    if _hash_slots is None:
+        _hash_slots = asyncio.Semaphore(max(1, settings.PASSWORD_HASH_CONCURRENCY))
+    return _hash_slots
+
+
+async def hash_password_async(raw: str) -> str:
+    """hash_password on a worker thread (the bcrypt library releases the GIL), bounded by PASSWORD_HASH_CONCURRENCY."""
+    async with _slots():
+        return await asyncio.to_thread(hash_password, raw)
+
+
+async def verify_password_constant_time_async(raw: str, hashed: str | None) -> bool:
+    """verify_password_constant_time on a worker thread: same constant work, without blocking the event loop."""
+    async with _slots():
+        return await asyncio.to_thread(verify_password_constant_time, raw, hashed)
 
 
 TokenType = Literal["access", "refresh", "service"]
