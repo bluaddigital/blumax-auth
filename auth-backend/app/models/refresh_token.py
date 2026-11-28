@@ -1,15 +1,16 @@
 """Same shape as Core's own refresh_tokens table: the row is a
 revocation/expiry index, not a secret store -- the JWT's `jti` claim IS
 this row's own primary key (see app/core/security.py's
-create_refresh_token). No token value is ever stored, hashed or
-otherwise.
+create_refresh_token). No token value is stored in plain text: the
+short-lived replay copy (replay_ciphertext) is encrypted with a key only
+the old token's holder can derive.
 """
 from __future__ import annotations
 
 import uuid
 from datetime import datetime
 
-from sqlalchemy import Boolean, DateTime, ForeignKey, String, func
+from sqlalchemy import Boolean, DateTime, ForeignKey, LargeBinary, String, func
 from sqlalchemy.dialects.postgresql import UUID as PGUUID
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -29,3 +30,8 @@ class RefreshToken(Base):
     ip_address: Mapped[str | None] = mapped_column(String(64), nullable=True)
     last_used_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    # Set on a row when it is rotated (migration 006). The new pair is kept for REFRESH_REPLAY_GRACE_SECONDS, encrypted with a
+    # key derived from THIS row's refresh token, so only a caller that holds that token can read it (app/services/refresh_replay.py).
+    replaced_by_id: Mapped[uuid.UUID | None] = mapped_column(PGUUID(as_uuid=True), nullable=True)
+    replay_ciphertext: Mapped[bytes | None] = mapped_column(LargeBinary, nullable=True)
+    replay_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)

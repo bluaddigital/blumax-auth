@@ -55,9 +55,11 @@ async def test_immediate_reuse_with_newer_session_is_refused_but_session_survive
     first = await client.post("/auth/refresh", json={"refresh_token": old_refresh})
     assert first.status_code == 200
 
-    # The losing tab's stale in-flight request, landing moments later.
+    # The losing tab's stale in-flight request, landing moments later. Since 2026-11-28 (refresh replay grace) it gets
+    # the SAME new pair the winner got, instead of a refusal.
     second = await client.post("/auth/refresh", json={"refresh_token": old_refresh})
-    assert second.status_code == 401
+    assert second.status_code == 200
+    assert second.json() == first.json()
 
     # The winning tab's session must be completely unaffected -- this is
     # the actual regression: before the fix, the line above would have
