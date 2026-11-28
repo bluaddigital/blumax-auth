@@ -26,7 +26,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
 from app.core.password_reset import consume_reset_code, mint_reset_code
-from app.core.security import hash_password, verify_password_constant_time
+from app.core.security import hash_password_async, verify_password_constant_time_async
 from app.core.session_revocation import revoke_user_sessions
 from app.models.user import User
 from app.services.auth_service import (
@@ -49,14 +49,14 @@ async def change_password(
     if user is None:
         raise PasswordError("Invalid credentials")
 
-    if not verify_password_constant_time(current_password, user.hashed_password):
+    if not await verify_password_constant_time_async(current_password, user.hashed_password):
         logger.info("password.change.failed", user_id=user_id, reason="wrong_current_password")
         raise PasswordError("Invalid credentials")
 
     if len(new_password) < settings.PASSWORD_MIN_LENGTH:
         raise PasswordError(f"password must be at least {settings.PASSWORD_MIN_LENGTH} characters")
 
-    user.hashed_password = hash_password(new_password)
+    user.hashed_password = await hash_password_async(new_password)
     await db.execute(revoke_all_refresh_tokens_stmt(user.id))
     await db.commit()
     await revoke_user_sessions(redis, user_id)
@@ -116,7 +116,7 @@ async def confirm_password_reset(
     if user is None or not user.is_active:
         raise PasswordError("Invalid or expired reset code")
 
-    user.hashed_password = hash_password(new_password)
+    user.hashed_password = await hash_password_async(new_password)
     await db.execute(revoke_all_refresh_tokens_stmt(user.id))
     await db.commit()
     await revoke_user_sessions(redis, user_id)

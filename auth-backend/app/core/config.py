@@ -77,6 +77,9 @@ class Settings(BaseSettings):
     # it applies whether or not the account exists (no enumeration); only
     # failures count, and a successful login clears the counter.
     LOGIN_ACCOUNT_FAILURE_LIMIT: int = 10
+    # Password hashing runs on worker threads, never on the event loop, so one slow check does not stall every other request.
+    # At most this many run at once per process: a burst of logins queues here instead of starving refresh and key reads.
+    PASSWORD_HASH_CONCURRENCY: int = 4
     LOGIN_ACCOUNT_FAILURE_WINDOW_SECONDS: int = 900
 
     # --- Session revocation fail-mode ---------------------------------------

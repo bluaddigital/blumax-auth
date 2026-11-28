@@ -7,7 +7,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
-from app.core.security import create_service_token, verify_password_constant_time
+from app.core.security import create_service_token, verify_password_constant_time_async
 from app.models.service_account import ServiceAccount
 
 logger = structlog.get_logger(__name__)
@@ -23,7 +23,7 @@ async def issue_service_token(db: AsyncSession, *, client_id: str, client_secret
 
     # Constant-work check regardless of whether `account` exists -- same
     # timing-side-channel closure as the human login path.
-    secret_ok = verify_password_constant_time(
+    secret_ok = await verify_password_constant_time_async(
         client_secret, account.client_secret_hash if account is not None else None
     )
 
