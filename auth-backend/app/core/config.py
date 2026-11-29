@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import json
 
-from pydantic import field_validator
+from pydantic import field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -51,6 +51,10 @@ class Settings(BaseSettings):
         return v
 
     DATABASE_URL: str
+    # Pool per web process (WEB_CONCURRENCY processes). Defaults = SQLAlchemy's own, so an unset value changes nothing.
+    DATABASE_POOL_SIZE: int = 5
+    DATABASE_MAX_OVERFLOW: int = 10
+    DATABASE_POOL_TIMEOUT: int = 30
     REDIS_URL: str
 
     # --- JWT / signing keys -------------------------------------------------
@@ -206,6 +210,18 @@ class Settings(BaseSettings):
         if value not in ("off", "on"):
             raise ValueError("TENANT_SCOPED_IDENTITY_MODE must be 'off' or 'on'")
         return value
+
+    @model_validator(mode="after")
+    def _no_dev_service_keys_in_production(self) -> "Settings":
+        """Production refuses to start with a missing, short or development value for the keys Core uses to push users
+        and to mint tokens (identity audit 28 Nov: staging ran with these defaults). The values are never echoed."""
+        if str(self.ENVIRONMENT).strip().lower() != "production":
+            return self
+        weak = [name for name in ("CORE_USER_SYNC_SERVICE_KEY", "CORE_TOKEN_MINT_SERVICE_KEY")
+                if len(getattr(self, name) or "") < 32 or getattr(self, name) == type(self).model_fields[name].default]
+        if weak:
+            raise ValueError(f"REFUSED in production: set real values (32+ characters) for {', '.join(weak)}")
+        return self
 
     @property
     def tenant_scoped_identity_enabled(self) -> bool:

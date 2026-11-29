@@ -5,7 +5,15 @@ from sqlalchemy.orm import DeclarativeBase
 
 from app.core.config import settings
 
-engine = create_async_engine(settings.DATABASE_URL, pool_pre_ping=True)
+# Pool per web process. The defaults are SQLAlchemy's own (5 + 10), so nothing changes unless set; production sets a
+# small cap (docker-compose.prod.yml) so the platform's connection budget can count Auth (scripts/connection-budget.py).
+engine = create_async_engine(
+    settings.DATABASE_URL,
+    pool_pre_ping=True,
+    pool_size=settings.DATABASE_POOL_SIZE,
+    max_overflow=settings.DATABASE_MAX_OVERFLOW,
+    pool_timeout=settings.DATABASE_POOL_TIMEOUT,
+)
 AsyncSessionLocal = async_sessionmaker(engine, expire_on_commit=False)
 
 
