@@ -58,6 +58,10 @@ class Settings(BaseSettings):
     # app/core/keys.py, deliberately -- see that module's own docstring for
     # the rotation sequence this mirrors.
     JWT_PRIVATE_KEY: str = ""
+    # Production (owner decision 29 Nov, note 46): the PEM lives in a read-only secret file mounted into the container
+    # (e.g. /run/secrets/auth_jwt_private_key), so it is not in the environment or `docker inspect`. Set this OR
+    # JWT_PRIVATE_KEY, never both (refused at start: which one signs would be ambiguous).
+    JWT_PRIVATE_KEY_FILE: str = ""
     JWT_DEV_KEY_PATH: str = ".dev-keys/auth-jwt-private.pem"
     JWT_PREVIOUS_PUBLIC_KEY: str = ""
     JWT_ISSUER: str = "https://auth.blumax.health"

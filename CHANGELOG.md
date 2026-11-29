@@ -2,6 +2,12 @@
 
 Started with 0.5.2; earlier releases are described in their tag commits (`git log v0.5.1`).
 
+## auth-backend: signing key from a mounted file (note 46; unreleased)
+
+- **`JWT_PRIVATE_KEY_FILE`**: path to a read-only secret file holding the RS256 PEM (production decision 29 Nov), so
+  the key is not in the environment or `docker inspect`. Set it or `JWT_PRIVATE_KEY`, never both (refused at start).
+  A missing, unreadable or empty file refuses to start; there is no fallback key, and the content is never logged.
+
 ## auth-backend: grants pushed by the control plane (note 44, step S3; unreleased)
 
 - **`service_accounts.may_manage_grants`** (migration `008`, default false): the capability the Superadmin job uses. An
