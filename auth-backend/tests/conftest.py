@@ -13,6 +13,7 @@ from app.core.database import Base, engine
 from app.core.security import hash_password
 from app.main import app
 from app.models.service_account import ServiceAccount
+from app.models.service_account_grant import ServiceAccountGrant  # noqa: F401 -- registers metadata
 from app.models.tenant_membership import TenantMembership  # noqa: F401 -- registers metadata
 from app.models.tenant_namespace import TenantNamespace  # noqa: F401 -- registers metadata
 from app.models.user import User
@@ -85,6 +86,7 @@ async def _make_service_account(db_session: AsyncSession, **overrides) -> tuple[
         may_mint_on_behalf=overrides.pop("may_mint_on_behalf", False),
         allowed_mint_destinations=overrides.pop("allowed_mint_destinations", None),
         may_manage_identities=overrides.pop("may_manage_identities", False),
+        may_manage_grants=overrides.pop("may_manage_grants", False),
     )
     db_session.add(account)
     await db_session.commit()

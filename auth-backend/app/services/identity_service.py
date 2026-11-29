@@ -19,7 +19,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
-from app.core.security import hash_password
+from app.core.security import hash_password_async
 from app.core.session_revocation import revoke_user_sessions
 from app.models.tenant_namespace import TenantNamespace, normalize_slug
 from app.models.user import User, normalize_identifier, normalize_username
@@ -86,7 +86,7 @@ async def create_identity(
     user = User(
         id=uuid.uuid4(), identifier=identifier, username=username,
         username_normalized=normalize_username(username),
-        hashed_password=hash_password(raw_password), is_active=True,
+        hashed_password=await hash_password_async(raw_password), is_active=True,
     )
     db.add(user)
     await db.commit()
@@ -161,7 +161,7 @@ async def _create_tenant_identity(
         id=uuid.uuid4(), tenant_id=tenant_id, identifier=norm_identifier,
         username=username.strip() if username and username.strip() else None,
         username_normalized=norm_username,
-        hashed_password=hash_password(raw_password), is_active=True,
+        hashed_password=await hash_password_async(raw_password), is_active=True,
     )
     db.add(user)
     try:
@@ -238,7 +238,7 @@ async def admin_set_password(db: AsyncSession, redis: Redis, *, user_id: uuid.UU
     if len(new_password) < settings.PASSWORD_MIN_LENGTH:
         raise IdentityError(f"password must be at least {settings.PASSWORD_MIN_LENGTH} characters")
     user = await get_identity(db, user_id)
-    user.hashed_password = hash_password(new_password)
+    user.hashed_password = await hash_password_async(new_password)
     await db.commit()
     await revoke_user_sessions(redis, str(user_id))
     logger.info("identity.password_admin_set", user_id=str(user_id))

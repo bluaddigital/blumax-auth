@@ -11,6 +11,7 @@ tenant/role/facility claims. Header carries `kid` (see app/core/keys.py).
 """
 from __future__ import annotations
 
+import asyncio
 import uuid
 from datetime import UTC, datetime, timedelta
 from typing import Any, Literal
@@ -53,6 +54,28 @@ def verify_password_constant_time(raw: str, hashed: str | None) -> bool:
     is_real_user = hashed is not None
     result = _pwd_context.verify(raw, hashed if is_real_user else _DUMMY_HASH)
     return result if is_real_user else False
+
+
+_hash_slots: asyncio.Semaphore | None = None
+
+
+def _slots() -> asyncio.Semaphore:
+    global _hash_slots
+    if _hash_slots is None:
+        _hash_slots = asyncio.Semaphore(max(1, settings.PASSWORD_HASH_CONCURRENCY))
+    return _hash_slots
+
+
+async def hash_password_async(raw: str) -> str:
+    """hash_password on a worker thread (the bcrypt library releases the GIL), bounded by PASSWORD_HASH_CONCURRENCY."""
+    async with _slots():
+        return await asyncio.to_thread(hash_password, raw)
+
+
+async def verify_password_constant_time_async(raw: str, hashed: str | None) -> bool:
+    """verify_password_constant_time on a worker thread: same constant work, without blocking the event loop."""
+    async with _slots():
+        return await asyncio.to_thread(verify_password_constant_time, raw, hashed)
 
 
 TokenType = Literal["access", "refresh", "service"]
@@ -235,6 +258,34 @@ def create_service_token(*, service_account_id: uuid.UUID, name: str) -> tuple[s
         claims.to_dict(), keys.private_pem(), algorithm=ALGORITHM,
         headers={"kid": keys.kid},
     )
+    return token, jti
+
+
+def create_scoped_service_token(
+    *, service_account_id: uuid.UUID, name: str, audience: str, tenant_id: uuid.UUID, actions: list[str],
+) -> tuple[str, str]:
+    """An organization-scoped service token (note 44, S2): the plain service token plus
+
+      aud    [JWT_AUDIENCE, audience] -- every existing verifier keeps enforcing its base audience; the relying
+             service (e.g. Billing) additionally requires its own audience
+      tid    the one tenant the token acts for (blumax_auth maps it to AuthContext.tenant_id)
+      scope  the granted actions, space-separated (RFC 9068 section 2.2.3 / RFC 8693). NOT `act`: that is RFC 8693's
+             actor claim, and blumax_auth refuses it on a service token.
+
+    Unlike the plain service token, this one does carry authorization: every claim was checked against a
+    ServiceAccountGrant row at issuance (decision of 29 Nov, note 44), and the token lives
+    SERVICE_TOKEN_EXPIRE_MINUTES (10) -- revoking the grant stops new tokens at once, old ones die within minutes."""
+    now = datetime.now(UTC)
+    jti = str(uuid.uuid4())
+    claims = ServiceTokenClaims(
+        sub=str(service_account_id), name=name, jti=jti, iat=now,
+        exp=now + timedelta(minutes=settings.SERVICE_TOKEN_EXPIRE_MINUTES),
+    ).to_dict()
+    claims["aud"] = [settings.JWT_AUDIENCE, audience]
+    claims["tid"] = str(tenant_id)
+    claims["scope"] = " ".join(sorted(set(actions)))
+    keys = signing_keys()
+    token = jwt.encode(claims, keys.private_pem(), algorithm=ALGORITHM, headers={"kid": keys.kid})
     return token, jti
 
 

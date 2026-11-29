@@ -42,6 +42,11 @@ see ServiceTokenClaims's own docstring for why):
                            only to redeem SSO codes must not automatically
                            gain the ability to create or deactivate
                            identities, and vice versa.
+
+  may_manage_grants        Whether this account may write ServiceAccountGrant rows (note 44, S3): the Superadmin
+                           control plane's job pushes, per tenant, which service may obtain which scoped token.
+                           Independent of everything above. An account with this capability can never be the
+                           TARGET of a grant (no self-escalation).
 """
 from __future__ import annotations
 
@@ -69,6 +74,7 @@ class ServiceAccount(Base):
     may_mint_on_behalf: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     allowed_mint_destinations: Mapped[list[str] | None] = mapped_column(ARRAY(String(50)), nullable=True)
     may_manage_identities: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    may_manage_grants: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
 
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(

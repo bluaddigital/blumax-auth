@@ -65,6 +65,9 @@ class Settings(BaseSettings):
 
     ACCESS_TOKEN_EXPIRE_MINUTES: int = 15
     REFRESH_TOKEN_EXPIRE_DAYS: int = 14
+    # A refresh token presented again within this many seconds of its own rotation gets the SAME new token pair back
+    # (two tabs or two requests racing one session). After it, reuse follows the reuse-detection rules. 0 = off.
+    REFRESH_REPLAY_GRACE_SECONDS: int = 30
 
     # --- Rate limiting (login) ----------------------------------------------
     LOGIN_RATE_LIMIT_MAX_ATTEMPTS: int = 10
@@ -74,6 +77,9 @@ class Settings(BaseSettings):
     # it applies whether or not the account exists (no enumeration); only
     # failures count, and a successful login clears the counter.
     LOGIN_ACCOUNT_FAILURE_LIMIT: int = 10
+    # Password hashing runs on worker threads, never on the event loop, so one slow check does not stall every other request.
+    # At most this many run at once per process: a burst of logins queues here instead of starving refresh and key reads.
+    PASSWORD_HASH_CONCURRENCY: int = 4
     LOGIN_ACCOUNT_FAILURE_WINDOW_SECONDS: int = 900
 
     # --- Session revocation fail-mode ---------------------------------------
@@ -107,6 +113,11 @@ class Settings(BaseSettings):
     # parameter worth keeping as-is since nothing about Blumax Auth's design
     # argues for a different value.
     SERVICE_TOKEN_EXPIRE_MINUTES: int = 10
+
+    # --- Organization-scoped service tokens (note 44, step S2) ---------------
+    # Audiences a scoped token may be issued for. A grant row for any other audience is never honoured: a typo or a
+    # stale grant cannot mint a token for a service nobody agreed to. Billing is the first relying service.
+    SCOPED_TOKEN_AUDIENCES: list[str] = ["blumax-billing"]
 
     # --- SSO code exchange (Phase 5) -----------------------------------------
     # Short-lived, single-use, Redis-backed authorization code -- see

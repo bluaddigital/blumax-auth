@@ -9,6 +9,7 @@ import structlog
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
+from app.api.grant_routes import grant_router
 from app.api.identity_routes import identity_router
 from app.api.internal_routes import internal_router
 from app.api.password_routes import password_router
@@ -63,6 +64,7 @@ def create_app() -> FastAPI:
     app.include_router(service_router)
     app.include_router(password_router)
     app.include_router(identity_router)
+    app.include_router(grant_router)
     app.include_router(internal_router)
     return app
 
