@@ -23,7 +23,9 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
 class Settings(BaseSettings):
-    model_config = SettingsConfigDict(env_file=".env", extra="ignore")
+    # hide_input_in_errors: a refused setting must never put the raw input (passwords in URLs, the signing key) into the
+    # error text or the logs; pydantic otherwise appends a truncated `input_value={...}` of every setting.
+    model_config = SettingsConfigDict(env_file=".env", extra="ignore", hide_input_in_errors=True)
 
     APP_NAME: str = "blumax-auth-backend"
     ENVIRONMENT: str = "development"

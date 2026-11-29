@@ -37,3 +37,15 @@ def test_production_with_real_keys_starts():
 
 def test_development_keeps_its_defaults():
     assert not _settings(ENVIRONMENT="development").is_production
+
+
+def test_the_refusal_never_contains_other_settings():
+    """Pydantic would append input_value={...} with the head and tail of every setting (review 29 Nov)."""
+    with pytest.raises(ValidationError) as exc:
+        _settings(ENVIRONMENT="production", DATABASE_URL="postgresql+asyncpg://u:DBSECRETMARKER@h/db",
+                  REDIS_URL="redis://:REDISSECRETMARKER@h:6379/0",
+                  JWT_PRIVATE_KEY="-----BEGIN PRIVATE KEY-----\nPRIVKEYMATERIAL\n-----END PRIVATE KEY-----")
+    text = str(exc.value)
+    assert "REFUSED in production" in text
+    for marker in ("DBSECRETMARKER", "REDISSECRETMARKER", "PRIVKEYMATERIAL", "input_value"):
+        assert marker not in text, marker
