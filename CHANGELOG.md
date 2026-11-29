@@ -2,6 +2,19 @@
 
 Started with 0.5.2; earlier releases are described in their tag commits (`git log v0.5.1`).
 
+## auth-backend: grants pushed by the control plane (note 44, step S3; unreleased)
+
+- **`service_accounts.may_manage_grants`** (migration `008`, default false): the capability the Superadmin job uses. An
+  account holding it can never receive a grant (no self-escalation).
+- **`PUT /admin/service-grants/tenants/{tenant_id}`** `{audience, grants: [{service, actions}]}`:
+  - The caller authenticates with a plain service token that has `may_manage_grants`.
+  - The body is the **complete** set for that tenant and audience: rows are created or updated, missing ones deleted.
+  - Re-sending the same set is a no-op (the response counts created / updated / deleted / unchanged).
+  - Refused as a whole with 422: an audience outside `SCOPED_TOKEN_AUDIENCES`, an unknown or inactive service, a
+    grant manager as target, a duplicate service, or empty or space-containing actions.
+- **`GET /admin/service-grants?tenant_id=&service=`** lists grants.
+- **`provision_service_account.py create --may-manage-grants`.**
+
 ## auth-backend: organization-scoped service tokens (note 44, step S2; unreleased)
 
 Service only (`auth-backend`); the `blumax_auth` package is unchanged. **No behaviour change for any existing token**:
