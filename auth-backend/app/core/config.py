@@ -114,6 +114,11 @@ class Settings(BaseSettings):
     # argues for a different value.
     SERVICE_TOKEN_EXPIRE_MINUTES: int = 10
 
+    # --- Organization-scoped service tokens (note 44, step S2) ---------------
+    # Audiences a scoped token may be issued for. A grant row for any other audience is never honoured: a typo or a
+    # stale grant cannot mint a token for a service nobody agreed to. Billing is the first relying service.
+    SCOPED_TOKEN_AUDIENCES: list[str] = ["blumax-billing"]
+
     # --- SSO code exchange (Phase 5) -----------------------------------------
     # Short-lived, single-use, Redis-backed authorization code -- see
     # app/core/sso_code.py. 60s mirrors Core's own SSO_CODE_TTL_SECONDS: long

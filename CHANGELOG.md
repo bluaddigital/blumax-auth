@@ -2,6 +2,27 @@
 
 Started with 0.5.2; earlier releases are described in their tag commits (`git log v0.5.1`).
 
+## auth-backend: organization-scoped service tokens (note 44, step S2; unreleased)
+
+Service only (`auth-backend`); the `blumax_auth` package is unchanged. **No behaviour change for any existing token**:
+the plain `POST /auth/service-token` still issues the thin token.
+
+- **`POST /auth/service-token/scoped`** `{client_id, client_secret, audience, tenant_id, actions[]}`:
+  - The client authenticates as on the plain endpoint (same constant-time check; 401 on bad credentials).
+  - A token is issued only when a `service_account_grants` row for (account, audience, tenant) covers **every**
+    requested action. Otherwise the answer is 403 "Not permitted" (refused, never trimmed); the precise reason is
+    logged (`service_token.scoped_refused`).
+- **Claims:** as the plain service token, plus:
+  - `aud = [JWT_AUDIENCE, audience]`, so existing verifiers keep enforcing `blumax`;
+  - `tid` (blumax_auth maps it to `AuthContext.tenant_id`);
+  - `scope`, space-separated per RFC 9068 §2.2.3. Not `act`: that is RFC 8693's actor claim, which blumax_auth
+    refuses on a service token.
+- **Lifetime:** `SERVICE_TOKEN_EXPIRE_MINUTES` (10).
+- **`SCOPED_TOKEN_AUDIENCES`** (default `["blumax-billing"]`): a grant for any other audience is never honoured.
+- **Migration `007_service_account_grants`:** new table only. Unique (account, audience, tenant); no "any tenant" row;
+  actions not empty.
+- **`scripts/grant_service_access.py grant|revoke|list`:** the operator path until S3 pushes grants from Superadmin.
+
 ## 0.6.4 (unreleased: no tag yet, the owner tags it)
 
 G8: scoped service tokens + delegated identity. **No behaviour change for any token Core issues today**: both need Core
