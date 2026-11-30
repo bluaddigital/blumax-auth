@@ -2,6 +2,16 @@
 
 Started with 0.5.2; earlier releases are described in their tag commits (`git log v0.5.1`).
 
+## auth-backend: signing key from a mounted file (note 46; unreleased)
+
+- **`JWT_PRIVATE_KEY_FILE`**: path to a read-only secret file holding the RS256 PEM (production decision 29 Nov), so
+  the key is not in the environment or `docker inspect`. Set it or `JWT_PRIVATE_KEY`, never both (refused at start).
+  A missing, unreadable or empty file refuses to start; there is no fallback key, and the content is never logged.
+- **Production refuses development service keys**: `CORE_USER_SYNC_SERVICE_KEY` / `CORE_TOKEN_MINT_SERVICE_KEY` left at
+  their development defaults or shorter than 32 characters stop the service from starting (values never echoed).
+- **`DATABASE_POOL_SIZE` / `DATABASE_MAX_OVERFLOW` / `DATABASE_POOL_TIMEOUT`**: the pool per web process, defaults =
+  SQLAlchemy's own (5 / 10 / 30), so nothing changes unless set.
+
 ## auth-backend: grants pushed by the control plane (note 44, step S3; unreleased)
 
 - **`service_accounts.may_manage_grants`** (migration `008`, default false): the capability the Superadmin job uses. An

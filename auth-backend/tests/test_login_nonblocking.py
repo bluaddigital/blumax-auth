@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import threading
 import time
 
 import pytest
@@ -50,16 +51,32 @@ async def test_a_refresh_is_not_held_up_by_logins_in_progress(client: AsyncClien
     assert took < baseline + 1.0, f"refresh took {took:.2f}s during logins vs {baseline:.2f}s alone"
 
 
-async def test_logins_run_in_parallel_up_to_the_limit(client: AsyncClient, test_user: User, slow_hash, monkeypatch):
+async def test_logins_run_in_parallel_up_to_the_limit(client: AsyncClient, test_user: User, monkeypatch):
+    """Four logins with a limit of 4 have their password checks overlap (off the event loop, not one after another).
+
+    Counts overlapping checks instead of timing the whole request: a wall-clock bound failed on a loaded test host."""
     monkeypatch.setattr(security, "_hash_slots", None)
     monkeypatch.setattr(settings, "PASSWORD_HASH_CONCURRENCY", 4)
-    start = time.perf_counter()
+    running, peak = 0, 0
+    lock = threading.Lock()
+    real = security.verify_password_constant_time
+
+    def counted(raw, hashed):
+        nonlocal running, peak
+        with lock:
+            running += 1
+            peak = max(peak, running)
+        time.sleep(0.4)
+        with lock:
+            running -= 1
+        return real(raw, hashed)
+
+    monkeypatch.setattr(security, "verify_password_constant_time", counted)
     replies = await asyncio.gather(*[
         client.post("/auth/login", json={"identifier": "alice@example.test", "password": PASSWORD}) for _ in range(4)
     ])
-    took = time.perf_counter() - start
     assert all(r.status_code == 200 for r in replies)
-    assert took < 1.2, f"4 checks of 0.4 s took {took:.2f}s: they ran one after another"
+    assert peak == 4, f"only {peak} password checks overlapped: they ran one after another"
 
 
 async def test_hashing_concurrency_is_bounded(client: AsyncClient, test_user: User, monkeypatch):
