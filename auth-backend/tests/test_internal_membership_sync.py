@@ -109,3 +109,22 @@ async def test_revoke_for_an_unknown_membership_is_a_harmless_noop(client: Async
         headers=_HEADERS,
     )
     assert r.status_code == 204
+
+
+async def test_membership_for_an_unknown_user_is_404_and_stores_nothing(client: AsyncClient, db_session: AsyncSession):
+    """Was a 500 (foreign key violation). 404 keeps Core's relay retrying: the user may still be on its way."""
+    user_id = uuid.uuid4()
+    r = await client.post(
+        "/internal/memberships/sync",
+        json={
+            "user_id": str(user_id), "tenant_id": str(uuid.uuid4()),
+            "role_name": "Nurse-OPD", "role_archetype": "CLINICIAN",
+        },
+        headers=_HEADERS,
+    )
+
+    assert r.status_code == 404, r.text
+    rows = (
+        await db_session.execute(TenantMembership.__table__.select().where(TenantMembership.user_id == user_id))
+    ).all()
+    assert rows == []
