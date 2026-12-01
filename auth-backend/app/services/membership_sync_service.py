@@ -22,6 +22,12 @@ class MembershipTenantMismatchError(Exception):
     not exist."""
 
 
+class MembershipUnknownUserError(Exception):
+    """A membership for a user_id this service does not hold (yet). The two Core
+    relays are independent, so a new staff member's membership can arrive before
+    the user does. Nothing is stored; Core retries."""
+
+
 async def sync_membership_from_core(
     db: AsyncSession,
     *,
@@ -38,7 +44,9 @@ async def sync_membership_from_core(
     "one event covers both" reasoning TENANT_MEMBER_ROLE_ASSIGNED's own
     docstring in blumax-backend gives."""
     user = await db.get(User, user_id)
-    if user is not None and user.tenant_id is not None and user.tenant_id != tenant_id:
+    if user is None:
+        raise MembershipUnknownUserError("user_id is not known to this service yet; sync the user first")
+    if user.tenant_id is not None and user.tenant_id != tenant_id:
         raise MembershipTenantMismatchError("membership tenant differs from the account's own tenant")
     existing = (
         await db.execute(
