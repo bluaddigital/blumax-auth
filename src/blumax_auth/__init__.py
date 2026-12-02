@@ -40,6 +40,7 @@ from blumax_auth.fastapi import (
     require_tenant,
     reset,
     verifier,
+    warm_jwks,
 )
 from blumax_auth.jwks import JwksCache
 from blumax_auth.patient import (
@@ -108,6 +109,7 @@ __all__ = [
     "enforce_active_facility",
     "install_error_handler",
     "jwks_cache",
+    "warm_jwks",
     "patient_jwks_cache",
     "require_active_facility",
     "require_auth",
