@@ -2,6 +2,17 @@
 
 Started with 0.5.2; earlier releases are described in their tag commits (`git log v0.5.1`).
 
+## blumax-auth library: signing keys available to a cold process while Core is down (unreleased)
+
+- **`blumax_auth.warm_jwks()`** (new, opt-in): call once from a service's startup after `configure()`. Every configured key cache loads its keys before the
+  process serves; if Core is down at boot it keeps retrying in the background (1 s doubling to 30 s). Never raises. A service that does not call it behaves
+  exactly as before. Found on dev 2 Dec 2026: with Core stopped, IPD (two server processes) answered 401 "signing keys unavailable" for about one request in
+  three, because a process that had never fetched the keys had nothing to verify with.
+- **Persisted last-good keys** (opt-in, `BLUMAX_AUTH_JWKS_CACHE_DIR` or `JwksCache(persist_dir=...)`): every successful fetch also writes the PUBLIC key set
+  (atomic, mode 0600, with its fetch time); a cold process loads it. The hard stale bound (`BLUMAX_AUTH_JWKS_MAX_STALE_SECONDS`, 24 h) counts from the
+  original fetch, so a withdrawn key is not trusted past it; rotation is unchanged. The directory must be writable only by the service. Off unless set.
+- No change to issuer/audience/signature checks; an unknown key is still refused.
+
 ## auth-backend: signing key from a mounted file (note 46; unreleased)
 
 - **`JWT_PRIVATE_KEY_FILE`**: path to a read-only secret file holding the RS256 PEM (production decision 29 Nov), so
