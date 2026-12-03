@@ -2,6 +2,13 @@
 
 Started with 0.5.2; earlier releases are described in their tag commits (`git log v0.5.1`).
 
+## blumax-auth library: permission catalogue shared between processes (unreleased)
+
+- **Shared copy of the permission catalogue** (opt-in, `PERMISSION_CATALOGUE_CACHE_DIR`): found on staging 2 Dec 2026, a service with `PERMISSION_LOCAL_MODE=local`
+  refused signed-in reads (503 `PERMISSION_CHECK_UNAVAILABLE`) with Core stopped, in every server process that had not yet fetched the catalogue itself
+  (reproduced 3 Dec: 3 processes, 23 of 30 reads refused one second after Core stopped). With the directory set, one process's fetch serves them all and
+  survives a process restart; the copy is ignored after 24 h or if another user could have written it. Off unless set.
+
 ## blumax-auth library: signing keys available to a cold process while Core is down (unreleased)
 
 - **`blumax_auth.warm_jwks()`** (new, opt-in): call once from a service's startup after `configure()`. Every configured key cache loads its keys before the
