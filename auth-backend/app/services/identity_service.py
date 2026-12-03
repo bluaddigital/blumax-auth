@@ -23,6 +23,7 @@ from app.core.security import hash_password_async
 from app.core.session_revocation import revoke_user_sessions
 from app.models.tenant_namespace import TenantNamespace, normalize_slug
 from app.models.user import User, normalize_identifier, normalize_username
+from app.services.auth_service import revoke_all_refresh_tokens_stmt
 
 logger = structlog.get_logger(__name__)
 
@@ -221,9 +222,17 @@ async def get_identity(db: AsyncSession, user_id: uuid.UUID) -> User:
     return user
 
 
+async def _end_refresh_sessions(db: AsyncSession, user_id: uuid.UUID) -> None:
+    """Revoke the user's refresh rows in the caller's transaction (ADMIN_ACTIONS_END_REFRESH_SESSIONS)."""
+    if settings.ADMIN_ACTIONS_END_REFRESH_SESSIONS:
+        await db.execute(revoke_all_refresh_tokens_stmt(user_id))
+
+
 async def set_active(db: AsyncSession, redis: Redis, *, user_id: uuid.UUID, is_active: bool) -> User:
     user = await get_identity(db, user_id)
     user.is_active = is_active
+    if not is_active:
+        await _end_refresh_sessions(db, user_id)
     await db.commit()
     if not is_active:
         # A deactivated identity must not keep a still-unexpired access
@@ -239,6 +248,7 @@ async def admin_set_password(db: AsyncSession, redis: Redis, *, user_id: uuid.UU
         raise IdentityError(f"password must be at least {settings.PASSWORD_MIN_LENGTH} characters")
     user = await get_identity(db, user_id)
     user.hashed_password = await hash_password_async(new_password)
+    await _end_refresh_sessions(db, user_id)
     await db.commit()
     await revoke_user_sessions(redis, str(user_id))
     logger.info("identity.password_admin_set", user_id=str(user_id))

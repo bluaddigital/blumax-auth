@@ -152,6 +152,10 @@ class Settings(BaseSettings):
     # if it leaks before use.
     PASSWORD_RESET_TTL_SECONDS: int = 15 * 60
     PASSWORD_MIN_LENGTH: int = 8
+    # An administrator's deactivation and password reset (/admin/identities) end the user's access tokens through the Redis
+    # marker, but leave their refresh rows alive: an unused one works again once the marker has expired (or once the account is
+    # re-activated). True revokes the rows in the same transaction, as a user's own password change already does.
+    ADMIN_ACTIONS_END_REFRESH_SESSIONS: bool = False
 
     # --- Core user sync (2026-10-24) -----------------------------------------
     # This service's own `users` table is a one-way mirror of Core's --
