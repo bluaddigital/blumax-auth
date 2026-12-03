@@ -104,14 +104,33 @@ class SigningKeys:
         return None
 
 
+def _configured_private_pem() -> str:
+    """The signing key PEM from JWT_PRIVATE_KEY or JWT_PRIVATE_KEY_FILE; "" when neither is set.
+
+    Both set, or a file that is missing, unreadable or empty, refuses to start: the service must never fall back to
+    another key silently. The file's content is never logged or put into an error message."""
+    inline, path = settings.JWT_PRIVATE_KEY, settings.JWT_PRIVATE_KEY_FILE.strip()
+    if inline and path:
+        raise RuntimeError("REFUSED: set JWT_PRIVATE_KEY or JWT_PRIVATE_KEY_FILE, not both.")
+    if not path:
+        return inline
+    try:
+        with open(path, encoding="utf-8") as fh:
+            pem = fh.read()
+    except OSError as exc:
+        raise RuntimeError(f"REFUSED: JWT_PRIVATE_KEY_FILE {path!r} cannot be read ({exc.strerror}).") from None
+    if not pem.strip():
+        raise RuntimeError(f"REFUSED: JWT_PRIVATE_KEY_FILE {path!r} is empty.")
+    return pem
+
+
 def _build() -> SigningKeys:
-    if settings.JWT_PRIVATE_KEY:
-        private_key = serialization.load_pem_private_key(
-            settings.JWT_PRIVATE_KEY.encode(), password=None
-        )
+    pem = _configured_private_pem()
+    if pem:
+        private_key = serialization.load_pem_private_key(pem.encode(), password=None)
     elif settings.is_production:
         raise RuntimeError(
-            "REFUSED: JWT_PRIVATE_KEY must be set in production -- "
+            "REFUSED: JWT_PRIVATE_KEY_FILE (or JWT_PRIVATE_KEY) must be set in production -- "
             "refusing to sign tokens with a generated/throwaway key."
         )
     else:

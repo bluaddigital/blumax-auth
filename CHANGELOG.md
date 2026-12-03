@@ -2,6 +2,34 @@
 
 Started with 0.5.2; earlier releases are described in their tag commits (`git log v0.5.1`).
 
+## blumax-auth library 0.6.5: permission catalogue shared between processes (2026-12-03)
+
+- **Shared copy of the permission catalogue** (opt-in, `PERMISSION_CATALOGUE_CACHE_DIR`): found on staging 2 Dec 2026, a service with `PERMISSION_LOCAL_MODE=local`
+  refused signed-in reads (503 `PERMISSION_CHECK_UNAVAILABLE`) with Core stopped, in every server process that had not yet fetched the catalogue itself
+  (reproduced 3 Dec: 3 processes, 23 of 30 reads refused one second after Core stopped). With the directory set, one process's fetch serves them all and
+  survives a process restart; the copy is ignored after 24 h or if another user could have written it. Off unless set.
+
+## blumax-auth library 0.6.5: signing keys available to a cold process while Core is down (2026-12-03)
+
+- **`blumax_auth.warm_jwks()`** (new, opt-in): call once from a service's startup after `configure()`. Every configured key cache loads its keys before the
+  process serves; if Core is down at boot it keeps retrying in the background (1 s doubling to 30 s). Never raises. A service that does not call it behaves
+  exactly as before. Found on dev 2 Dec 2026: with Core stopped, IPD (two server processes) answered 401 "signing keys unavailable" for about one request in
+  three, because a process that had never fetched the keys had nothing to verify with.
+- **Persisted last-good keys** (opt-in, `BLUMAX_AUTH_JWKS_CACHE_DIR` or `JwksCache(persist_dir=...)`): every successful fetch also writes the PUBLIC key set
+  (atomic, mode 0600, with its fetch time); a cold process loads it. The hard stale bound (`BLUMAX_AUTH_JWKS_MAX_STALE_SECONDS`, 24 h) counts from the
+  original fetch, so a withdrawn key is not trusted past it; rotation is unchanged. The directory must be writable only by the service. Off unless set.
+- No change to issuer/audience/signature checks; an unknown key is still refused.
+
+## auth-backend: signing key from a mounted file (note 46; unreleased)
+
+- **`JWT_PRIVATE_KEY_FILE`**: path to a read-only secret file holding the RS256 PEM (production decision 29 Nov), so
+  the key is not in the environment or `docker inspect`. Set it or `JWT_PRIVATE_KEY`, never both (refused at start).
+  A missing, unreadable or empty file refuses to start; there is no fallback key, and the content is never logged.
+- **Production refuses development service keys**: `CORE_USER_SYNC_SERVICE_KEY` / `CORE_TOKEN_MINT_SERVICE_KEY` left at
+  their development defaults or shorter than 32 characters stop the service from starting (values never echoed).
+- **`DATABASE_POOL_SIZE` / `DATABASE_MAX_OVERFLOW` / `DATABASE_POOL_TIMEOUT`**: the pool per web process, defaults =
+  SQLAlchemy's own (5 / 10 / 30), so nothing changes unless set.
+
 ## auth-backend: grants pushed by the control plane (note 44, step S3; unreleased)
 
 - **`service_accounts.may_manage_grants`** (migration `008`, default false): the capability the Superadmin job uses. An

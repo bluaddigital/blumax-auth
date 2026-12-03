@@ -22,6 +22,7 @@ from app.services.auth_service import (
 )
 from app.services.membership_sync_service import (
     MembershipTenantMismatchError,
+    MembershipUnknownUserError,
     revoke_membership_from_core,
     sync_membership_from_core,
 )
@@ -91,6 +92,9 @@ async def sync_membership_route(
         )
     except MembershipTenantMismatchError as exc:
         raise HTTPException(status.HTTP_409_CONFLICT, str(exc)) from exc
+    except MembershipUnknownUserError as exc:
+        # 404, not 409 / 422: Core's relay retries it (those two are terminal there).
+        raise HTTPException(status.HTTP_404_NOT_FOUND, str(exc)) from exc
 
 
 @internal_router.post(

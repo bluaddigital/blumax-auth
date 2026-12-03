@@ -63,6 +63,13 @@ in byte i // 8 at position i % 8 (LSB first), trailing zero bytes trimmed, base6
 
 Platform admins never reach this module (require_permission/check_permission pass them first, unchanged). An unscoped
 service token is a fallback (service_token) and keeps today's Core path; a scoped one (G8) is answered from its `perm`.
+Shared copy (opt-in, PERMISSION_CATALOGUE_CACHE_DIR or LocalEvaluator(catalogue_cache_dir=...)): the catalogue is held per
+process, so while Core is down a process that never fetched it can only ask Core, and refuses. With a directory set, every
+catalogue fetched from Core is also saved there (atomic, mode 0600, with its fetch time), and a process that holds none, or
+an older one than the token needs, takes the saved copy first. A copy older than 24 h, writable by anyone else, or
+unreadable is ignored. The directory must be writable only by the service. Freshness (authz_ver) and every other rule above
+are unchanged.
+
 A delegated token (Core token exchange, `act` claim) is a staff access token and needs nothing special: its `perm` is
 already the user's permissions INTERSECT the service's scopes.
 """
@@ -72,8 +79,13 @@ import asyncio
 import base64
 import binascii
 import contextlib
+import hashlib
+import json
 import logging
 import os
+import stat
+import tempfile
+import time
 from collections import OrderedDict
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -106,6 +118,14 @@ MAX_CATALOGUE_TIMEOUT_SECONDS = 30.0
 ENV_REDIS_URL = "PERMISSION_AUTHZ_VER_REDIS_URL"
 ENV_CACHE_SECONDS = "PERMISSION_AUTHZ_VER_CACHE_SECONDS"
 ENV_CATALOGUE_TIMEOUT_SECONDS = "PERMISSION_CATALOGUE_TIMEOUT_SECONDS"
+#: Directory for the shared copy of the catalogue (see "Shared copy" in the module docstring). Unset -> off.
+ENV_CATALOGUE_CACHE_DIR = "PERMISSION_CATALOGUE_CACHE_DIR"
+#: A saved copy older than this (counted from its fetch from Core) is ignored; the same 24 h bound as persisted signing keys.
+MAX_CATALOGUE_COPY_AGE_SECONDS = 24 * 3600.0
+
+
+def _wall_time() -> float:
+    return time.time()
 
 
 class InvalidBitset(ValueError):
@@ -211,8 +231,15 @@ class LocalEvaluator:
         redis_timeout_seconds: float = DEFAULT_REDIS_TIMEOUT_SECONDS,
         catalogue_retry_seconds: float = DEFAULT_CATALOGUE_RETRY_SECONDS,
         catalogue_timeout_seconds: float | None = None,
+        catalogue_cache_dir: str | None = None,
     ) -> None:
         self._core_url = core_url.rstrip("/")
+        cache_dir = catalogue_cache_dir if catalogue_cache_dir is not None else os.environ.get(ENV_CATALOGUE_CACHE_DIR, "").strip()
+        # One file per Core URL, so two issuers never share a copy.
+        self._cat_path = (
+            os.path.join(cache_dir, f"authz-catalogue-{hashlib.sha256(self._core_url.encode()).hexdigest()[:16]}.json") if cache_dir else None
+        )
+        self._cat_seen: tuple[int, int] | None = None  # (mtime_ns, size) of the copy last read: it is not parsed twice
         # The catalogue fetch is the only HTTP call this evaluator makes. `timeout_seconds` (the permission-check timeout)
         # is kept only as the fallback for a caller that builds an evaluator directly without a catalogue timeout.
         self._timeout = catalogue_timeout_seconds if catalogue_timeout_seconds is not None else timeout_seconds
@@ -464,6 +491,8 @@ class LocalEvaluator:
         held = self._catalogue
         if held is not None and held.version >= cv:
             return
+        if self._load_saved(cv):
+            return  # another process of this service already fetched it: no call to Core, and this request can use it
         task = self._cat_task
         if task is not None:
             if not task.done() and task.get_loop() is asyncio.get_running_loop():
@@ -513,11 +542,65 @@ class LocalEvaluator:
         held = self._catalogue
         if held is None or catalogue.version >= held.version:
             self._catalogue = catalogue
+            self._save(resp.json())
             _log.info(
                 "permission_catalogue_loaded catalogue_version=%s codes=%s", catalogue.version, len(catalogue.idx_by_code),
                 extra={"catalogue_version": catalogue.version, "codes": len(catalogue.idx_by_code)},
             )
         return self._catalogue  # type: ignore[return-value]
+
+    # ── shared copy (opt-in) ─────────────────────────────────────────────────
+
+    def _save(self, body: Any) -> None:
+        """Write the catalogue just fetched from Core (atomic, 0600). A disk problem is logged and never reaches a request."""
+        if not self._cat_path:
+            return
+        tmp = None
+        try:
+            directory = os.path.dirname(self._cat_path)
+            os.makedirs(directory, mode=0o700, exist_ok=True)
+            fd, tmp = tempfile.mkstemp(dir=directory, suffix=".tmp")
+            with os.fdopen(fd, "w") as handle:
+                json.dump({"fetched_at": _wall_time(), "catalogue": body}, handle)
+            os.replace(tmp, self._cat_path)
+        except Exception as exc:  # noqa: BLE001 -- a read-only or full disk must never break a permission check
+            _log.warning("permission_catalogue_save_failed error=%s", type(exc).__name__, extra={"error": type(exc).__name__})
+            if tmp is not None:
+                with contextlib.suppress(OSError):
+                    os.unlink(tmp)
+
+    def _load_saved(self, cv: int) -> bool:
+        """Hold the saved copy if it is newer than what this process holds. True when the held catalogue now covers `cv`."""
+        if not self._cat_path:
+            return False
+        try:
+            info = os.stat(self._cat_path)
+            signature = (info.st_mtime_ns, info.st_size)
+            if signature == self._cat_seen:
+                return False
+            self._cat_seen = signature
+            # The copy decides which bit means which code: take it only if nobody but this service's user can have written it.
+            if info.st_uid != os.geteuid() or info.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
+                _log.warning("permission_catalogue_copy_ignored reason=unsafe_file")
+                return False
+            with open(self._cat_path) as handle:
+                saved = json.load(handle)
+            if not 0 <= _wall_time() - float(saved["fetched_at"]) <= MAX_CATALOGUE_COPY_AGE_SECONDS:
+                return False
+            catalogue = Catalogue.parse(saved["catalogue"])
+        except FileNotFoundError:
+            return False
+        except Exception as exc:  # noqa: BLE001
+            _log.warning("permission_catalogue_copy_ignored reason=%s", type(exc).__name__, extra={"reason": type(exc).__name__})
+            return False
+        held = self._catalogue
+        if held is None or catalogue.version > held.version:
+            self._catalogue = catalogue
+            _log.info(
+                "permission_catalogue_loaded_from_copy catalogue_version=%s codes=%s", catalogue.version, len(catalogue.idx_by_code),
+                extra={"catalogue_version": catalogue.version, "codes": len(catalogue.idx_by_code)},
+            )
+        return self._catalogue.version >= cv
 
     def _catalogue_failed(self, *, reason: str, back_off: bool) -> None:
         retry_in = self._cat_retry if back_off else 0.0

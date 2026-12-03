@@ -42,6 +42,8 @@ _bearer = HTTPBearer(auto_error=False)
 
 _verifier: TokenVerifier | MultiIssuerTokenVerifier | None = None
 _jwks: JwksCache | None = None
+_caches: list[JwksCache] = []          # every key cache configure() built (primary and any also_trust), for warm_jwks()
+_warm_tasks: set = set()
 
 
 @dataclass(frozen=True)
@@ -84,6 +86,7 @@ def configure(
     logged as `token_service_audience_missing`; refusing it is G6. None (default) = no check, exactly as before."""
     global _verifier, _jwks
     _jwks = JwksCache(jwks_url, ttl_seconds=ttl_seconds)
+    _caches[:] = [_jwks]
     primary = TokenVerifier(
         _jwks, issuer=issuer, audience=audience, leeway_seconds=leeway_seconds,
         service_audience=service_audience,
@@ -95,6 +98,7 @@ def configure(
     verifiers = [primary]
     for anchor in also_trust:
         cache = JwksCache(anchor.jwks_url, ttl_seconds=anchor.ttl_seconds)
+        _caches.append(cache)
         verifiers.append(TokenVerifier(
             cache, issuer=anchor.issuer, audience=anchor.audience,
             leeway_seconds=anchor.leeway_seconds,
@@ -124,11 +128,47 @@ def verifier() -> TokenVerifier | MultiIssuerTokenVerifier:
     return _verifier
 
 
+async def warm_jwks(*, retry_in_background: bool = True, max_backoff_seconds: float = 30.0) -> bool:
+    """Make this process hold signing keys BEFORE it serves, so it can verify tokens while Core is unreachable.
+
+    Call once from the service's startup (its lifespan), after `configure()`. Each configured key cache loads its persisted copy (if
+    BLUMAX_AUTH_JWKS_CACHE_DIR is set) or fetches from the network. Returns True when every cache holds keys. When some do not (Core down at
+    boot) and `retry_in_background` is set, a background task keeps trying with back-off (1 s doubling to `max_backoff_seconds`) until they do,
+    so the service starts and recovers by itself. Never raises, never blocks start beyond one fetch timeout per cache. A service that does
+    not call this behaves exactly as before (keys are fetched lazily on first use)."""
+    import asyncio  # noqa: PLC0415
+
+    caches = list(_caches)
+    results = await asyncio.gather(*(c.warm() for c in caches), return_exceptions=True)
+    pending = [c for c, ok in zip(caches, results, strict=True) if ok is not True]
+    if pending and retry_in_background:
+        async def _retry() -> None:
+            delay = 1.0
+            while pending:
+                await asyncio.sleep(delay)
+                for cache in list(pending):
+                    try:
+                        if await cache.warm():
+                            pending.remove(cache)
+                    except Exception:  # noqa: BLE001
+                        pass
+                delay = min(delay * 2, max_backoff_seconds)
+
+        task = asyncio.ensure_future(_retry())
+        _warm_tasks.add(task)
+        task.add_done_callback(_warm_tasks.discard)
+    return not pending
+
+
 def reset() -> None:
     """Drop configuration. Tests only."""
     global _verifier, _jwks
     _verifier = None
     _jwks = None
+    _caches.clear()
+    for task in list(_warm_tasks):
+        task.cancel()
+    _warm_tasks.clear()
 
 
 # ─── Dependencies ─────────────────────────────────────────────────────────────

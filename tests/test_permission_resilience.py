@@ -106,7 +106,7 @@ def test_negative_settings_are_refused(bad):
 
 
 def test_version_is_0_6_4():
-    assert blumax_auth.__version__ == "0.6.4"
+    assert blumax_auth.__version__ == "0.6.5"
 
 
 # ─── C3: retry once on NO answer ──────────────────────────────────────────────

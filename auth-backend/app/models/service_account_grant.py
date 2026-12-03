@@ -35,7 +35,7 @@ class ServiceAccountGrant(Base):
 
     id: Mapped[uuid.UUID] = mapped_column(PGUUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     service_account_id: Mapped[uuid.UUID] = mapped_column(
-        PGUUID(as_uuid=True), ForeignKey("service_accounts.id", ondelete="CASCADE"), nullable=False, index=True,
+        PGUUID(as_uuid=True), ForeignKey("service_accounts.id", ondelete="CASCADE"), nullable=False,
     )
     audience: Mapped[str] = mapped_column(String(100), nullable=False)
     tenant_id: Mapped[uuid.UUID] = mapped_column(PGUUID(as_uuid=True), nullable=False, index=True)

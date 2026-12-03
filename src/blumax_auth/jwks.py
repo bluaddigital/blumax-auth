@@ -32,12 +32,30 @@ usable keys were held. Now, while the held keys are still inside the stale bound
 a request whose key is held is answered AT ONCE, at most one caller tries the
 refresh, and after a failed attempt no new attempt starts for `min_refetch_interval`.
 The stale bound itself is unchanged: past it, verification still fails closed.
+
+Cold processes (a process that has never held keys)
+---------------------------------------------------
+Everything above protects a process that already holds keys. A process that has NEVER fetched them (a fresh server worker, a restarted container,
+the second of two uvicorn workers) has nothing to serve while Core is down, and answers 401 "signing keys unavailable" for every token it
+cannot verify. Found on dev 2 Dec 2026 (Core stopped: about one request in three refused). Two additive, opt-in remedies:
+
+* `warm()` / `blumax_auth.warm_jwks()`: fetch (with retry and back-off) at process start, so a worker holds keys before it serves, and as soon as
+  Core is reachable if it was down at boot.
+* Persisted last-good keys: when BLUMAX_AUTH_JWKS_CACHE_DIR (or `persist_dir`) is set, every successful fetch also writes the PUBLIC key set to
+  that directory (atomic, mode 0600, with the wall-clock time it was fetched) and a cold process loads it. The stale bound still applies, measured
+  from the original fetch time, so a withdrawn key is still not trusted past `max_stale_seconds`. The directory must be writable only by this
+  service (a container's own /tmp): whoever can write there chooses which keys are trusted, the same trust as shipping keys as config (`seed`).
+  Off unless set: nothing is written or read and behaviour is exactly as before.
 """
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import json
+import logging
 import os
 import time
+from time import time as _wall_time  # wall clock for the persisted copy; a distinct name so a test's `time` shim cannot affect it
 from typing import Any
 
 import httpx
@@ -45,6 +63,7 @@ import httpx
 from blumax_auth.errors import InvalidToken
 
 DEFAULT_MAX_STALE_SECONDS = 24 * 3600.0
+_log = logging.getLogger(__name__)
 
 
 class JwksCache:
@@ -58,6 +77,7 @@ class JwksCache:
         timeout_seconds: float = 5.0,
         min_refetch_interval: float = 10.0,
         max_stale_seconds: float | None = None,
+        persist_dir: str | None = None,
     ) -> None:
         self._url = jwks_url
         self._ttl = ttl_seconds
@@ -78,6 +98,12 @@ class JwksCache:
             raise ValueError("max_stale_seconds must be >= 0 (0 disables the bound)")
         self._max_stale = max_stale_seconds
 
+        persist_dir = persist_dir if persist_dir is not None else os.environ.get("BLUMAX_AUTH_JWKS_CACHE_DIR", "").strip()
+        self._persist_path = (
+            os.path.join(persist_dir, "jwks-" + hashlib.sha256(jwks_url.encode()).hexdigest()[:16] + ".json") if persist_dir else None
+        )
+        self._persist_tried = False
+
         self._keys: dict[str, dict[str, Any]] = {}
         self._fetched_at: float = 0.0
         self._last_attempt: float = 0.0
@@ -92,18 +118,21 @@ class JwksCache:
         Used by tests, and by any deployment that ships Core's public keys as
         config rather than discovering them.
         """
-        self._install(jwks)
+        self._install(jwks, persist=False)
 
     def clear(self) -> None:
         self._keys = {}
         self._fetched_at = 0.0
         self._last_attempt = 0.0
         self._last_failed = False
+        self._persist_tried = False
 
     # ── Lookup ───────────────────────────────────────────────────────────
 
     async def get_key(self, kid: str | None) -> dict[str, Any]:
         """Return the JWK for `kid`, refetching once if it is unknown."""
+        if not self._keys:
+            self._load_persisted()  # a cold process: the last good keys saved by a previous run, if any (no-op unless configured)
         held = self._match(kid)
         if held is not None and self._is_fresh():
             return held
@@ -196,10 +225,59 @@ class JwksCache:
                         "Cannot verify tokens: signing keys unavailable"
                     ) from exc
 
-    def _install(self, jwks: dict[str, Any]) -> bool:
+    def _install(self, jwks: dict[str, Any], *, persist: bool = True) -> bool:
         keys = {k["kid"]: k for k in jwks.get("keys", []) if k.get("kid")}
         if keys:
             self._keys = keys
             self._fetched_at = time.monotonic()
+            if persist:
+                self._save_persisted(keys)
             return True
         return False
+
+    # ── Warm-up and persisted copy (opt-in; see the module docstring) ─────
+
+    async def warm(self) -> bool:
+        """Hold keys now: from the persisted copy or, failing that, from the network. True when keys are held afterwards. Never raises."""
+        if not self._keys:
+            self._load_persisted()
+        if self._is_fresh():
+            return True
+        try:
+            await self._refresh(force=True)
+        except InvalidToken:
+            pass
+        return bool(self._keys)
+
+    def _save_persisted(self, keys: dict[str, dict[str, Any]]) -> None:
+        if not self._persist_path:
+            return
+        try:
+            os.makedirs(os.path.dirname(self._persist_path), mode=0o700, exist_ok=True)
+            tmp = f"{self._persist_path}.{os.getpid()}.tmp"
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w") as handle:
+                json.dump({"fetched_at": _wall_time(), "keys": list(keys.values())}, handle)
+            os.replace(tmp, self._persist_path)
+        except Exception:  # noqa: BLE001 - a read-only or full disk must never break authentication
+            _log.warning("could not persist the key set to %s", self._persist_path, exc_info=False)
+
+    def _load_persisted(self) -> None:
+        """Install the last good key set saved by a previous process, if allowed. Once per cold start; never raises."""
+        if not self._persist_path or self._persist_tried or self._keys:
+            return
+        self._persist_tried = True
+        try:
+            with open(self._persist_path) as handle:
+                saved = json.load(handle)
+            age = max(0.0, _wall_time() - float(saved["fetched_at"]))
+            if self._max_stale > 0 and age > self._max_stale:
+                return  # too old to trust: same fail-closed bound as for a held key
+            keys = {k["kid"]: k for k in saved["keys"] if isinstance(k, dict) and k.get("kid")}
+            if keys:
+                self._keys = keys
+                self._fetched_at = time.monotonic() - age  # its real age, so the TTL and the stale bound count from the original fetch
+        except FileNotFoundError:
+            return
+        except Exception:  # noqa: BLE001
+            _log.warning("ignoring an unreadable persisted key set at %s", self._persist_path, exc_info=False)

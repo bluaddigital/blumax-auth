@@ -8,7 +8,7 @@ was copied per service: OPD, IPD and Appointments each shipped a byte-identical
 41-line security.py, none of them wired up. Three copies of dead code is what
 drift looks like before it starts.
 """
-__version__ = "0.6.4"  # keep equal to pyproject.toml [project].version
+__version__ = "0.6.5"  # keep equal to pyproject.toml [project].version
 
 from blumax_auth.context import Actor, AuthContext
 from blumax_auth.errors import (
@@ -40,6 +40,7 @@ from blumax_auth.fastapi import (
     require_tenant,
     reset,
     verifier,
+    warm_jwks,
 )
 from blumax_auth.jwks import JwksCache
 from blumax_auth.patient import (
@@ -108,6 +109,7 @@ __all__ = [
     "enforce_active_facility",
     "install_error_handler",
     "jwks_cache",
+    "warm_jwks",
     "patient_jwks_cache",
     "require_active_facility",
     "require_auth",
