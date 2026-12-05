@@ -1,5 +1,5 @@
-"""A signed-in person's own sessions: see them, end one. An access token already issued for an ended session
-keeps working until it expires.
+"""A signed-in person's own sessions: see them, end one. Ending one also ends its access tokens, here and in every
+service that checks the shared revocation markers.
 """
 from __future__ import annotations
 
@@ -8,9 +8,11 @@ from datetime import datetime
 
 from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel
+from redis.asyncio import Redis
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.deps import get_db, require_human_user_id
+from app.api.deps import get_db, get_redis, require_human_user_id
+from app.core.session_revocation import revoke_session
 from app.models.session import AuthSession
 from app.services import records, session_service
 
@@ -42,7 +44,8 @@ async def list_sessions_route(
 @session_router.delete("/{session_id}", status_code=status.HTTP_204_NO_CONTENT)
 async def end_session_route(
     session_id: uuid.UUID,
-    user_id: str = Depends(require_human_user_id), db: AsyncSession = Depends(get_db),
+    user_id: str = Depends(require_human_user_id),
+    db: AsyncSession = Depends(get_db), redis: Redis = Depends(get_redis),
 ) -> None:
     session = await db.get(AuthSession, session_id)
     # Someone else's session answers exactly as one that does not exist.
@@ -51,3 +54,4 @@ async def end_session_route(
     await session_service.end(db, session_id, "logout")
     records.record(db, "sign_out", user_id=session.user_id, session_id=session_id)
     await db.commit()
+    await revoke_session(redis, str(session_id))

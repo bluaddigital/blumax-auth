@@ -87,6 +87,12 @@ class Settings(BaseSettings):
     SESSION_ABSOLUTE_MAX_DAYS: int = 90
     # Finished sessions (they hold addresses) and finished invitations are deleted after this long.
     SESSION_RECORD_RETENTION_DAYS: int = 90
+    # Outgoing events (sessions ended, accounts changed): the Redis stream they are sent to. Empty = not sent yet;
+    # they wait in the database. Published rows are deleted after OUTBOX_RETENTION_DAYS.
+    EVENT_STREAM_NAME: str = ""
+    EVENT_PUBLISH_INTERVAL_SECONDS: float = 2.0
+    EVENT_STREAM_MAXLEN: int = 100_000
+    OUTBOX_RETENTION_DAYS: int = 30
     # How long an invitation or an administrator's reset link works.
     INVITATION_TTL_HOURS: int = 72
 

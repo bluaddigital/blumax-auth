@@ -124,7 +124,11 @@ class TokenClaims:
         tenant_id: str | None = None, tenant_slug: str | None = None,
         role: str | None = None, archetype: str | None = None,
         facility_ids: list[str] | None = None,
+        session_id: str | None = None, auth_time: int | None = None, amr: list[str] | None = None,
     ) -> None:
+        self.session_id = session_id
+        self.auth_time = auth_time
+        self.amr = amr
         self.sub = sub
         self.type = token_type
         self.jti = jti
@@ -146,6 +150,12 @@ class TokenClaims:
             "iat": self.iat,
             "exp": self.exp,
         }
+        if self.session_id is not None:
+            # sid: the sign-in this token belongs to (blumax_auth already honours session_revoked_sid:{sid}).
+            # auth_time and amr: when and how the person proved who they are (OpenID Connect, RFC 8176).
+            out["sid"] = self.session_id
+            out["auth_time"] = self.auth_time
+            out["amr"] = self.amr
         if self.tenant_id is not None:
             out["tid"] = self.tenant_id
             out["tsl"] = self.tenant_slug
@@ -219,6 +229,7 @@ def create_access_token(
     tenant_id: uuid.UUID | None = None, tenant_slug: str | None = None,
     role: str | None = None, archetype: str | None = None,
     facility_ids: list[uuid.UUID] | None = None,
+    session_id: uuid.UUID | None = None, auth_time: datetime | None = None, amr: list[str] | None = None,
 ) -> tuple[str, str]:
     """Returns (token, jti). Tenant/role/facility claims are embedded only
     when `tenant_id` is given -- see TokenClaims' own docstring."""
@@ -230,6 +241,9 @@ def create_access_token(
         tenant_id=str(tenant_id) if tenant_id is not None else None,
         tenant_slug=tenant_slug, role=role, archetype=archetype,
         facility_ids=[str(f) for f in facility_ids] if facility_ids is not None else None,
+        session_id=str(session_id) if session_id is not None else None,
+        auth_time=int(auth_time.timestamp()) if auth_time is not None else None,
+        amr=list(amr) if amr is not None else None,
     )
     keys = signing_keys()
     token = jwt.encode(

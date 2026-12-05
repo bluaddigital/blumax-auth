@@ -1,5 +1,5 @@
-"""`outbox_events`: what other services must hear about, written in the same transaction as the change. Publishing is
-a separate job (not built yet). `processed_events`: requests from other services already carried out, so a repeat
+"""`outbox_events`: what other services must hear about, written in the same transaction as the change, and sent by
+app/services/event_publisher.py. `processed_events`: requests from other services already carried out, so a repeat
 does nothing.
 """
 from __future__ import annotations
