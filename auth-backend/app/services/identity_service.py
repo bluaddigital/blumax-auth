@@ -23,7 +23,7 @@ from app.core.security import hash_password_async
 from app.core.session_revocation import revoke_user_sessions
 from app.models.tenant_namespace import TenantNamespace, normalize_slug
 from app.models.user import User, normalize_identifier, normalize_username
-from app.services.auth_service import revoke_all_refresh_tokens_stmt
+from app.services import records, session_service
 
 logger = structlog.get_logger(__name__)
 
@@ -78,12 +78,30 @@ async def _free_global_names(
     return identifier, username
 
 
-async def _commit_new_identity(db: AsyncSession) -> None:
+async def _commit_new_identity(
+    db: AsyncSession, user: User, *, actor_id: uuid.UUID | None, event_type: str = "account_created",
+) -> None:
+    """Writes a new account with its security record and its outgoing event."""
     try:
+        db.add(user)
+        await db.flush()
+        records.record(db, event_type, user=user, actor_type="service" if actor_id else "system", actor_id=actor_id)
+        await records.account_event(db, "account.created", user.id)
         await db.commit()
     except IntegrityError as exc:  # a concurrent create won the race on a unique index
         await db.rollback()
-        raise DuplicateIdentifierError("identifier, username or id already exists") from exc
+        raise DuplicateIdentifierError("identifier, username, id or tenant code already exists") from exc
+
+
+async def tenant_name_taken(db: AsyncSession, tenant_id: uuid.UUID, names: set[str]) -> bool:
+    """Whether any of these (normalized) login names is either login name of an account in this tenant."""
+    clash = await db.execute(
+        select(User.id).where(
+            User.tenant_id == tenant_id,
+            or_(func.lower(User.identifier).in_(names), User.username_normalized.in_(names)),
+        ).limit(1)
+    )
+    return clash.scalar_one_or_none() is not None
 
 
 async def create_identity(
@@ -113,8 +131,7 @@ async def create_identity(
         username_normalized=normalize_username(username),
         hashed_password=await hash_password_async(raw_password), is_active=True,
     )
-    db.add(user)
-    await _commit_new_identity(db)
+    await _commit_new_identity(db, user, actor_id=created_user_id)
     await db.refresh(user)
     logger.info("identity.created", user_id=str(user.id), created_by=str(created_user_id) if created_user_id else None)
     return user, temp_password
@@ -161,15 +178,7 @@ async def _create_tenant_identity(
         raise IdentityError("identifier must not be blank")
     norm_username = normalize_username(username)
     names = {norm_identifier} | ({norm_username} if norm_username else set())
-    clash = (
-        await db.execute(
-            select(User.id).where(
-                User.tenant_id == tenant_id,
-                or_(User.identifier.in_(names), User.username_normalized.in_(names)),
-            ).limit(1)
-        )
-    ).scalar_one_or_none()
-    if clash is not None:
+    if await tenant_name_taken(db, tenant_id, names):
         raise DuplicateIdentifierError("identifier or username already exists in this tenant")
 
     if tenant_slug is not None:
@@ -188,14 +197,7 @@ async def _create_tenant_identity(
         username_normalized=norm_username,
         hashed_password=await hash_password_async(raw_password), is_active=True,
     )
-    db.add(user)
-    try:
-        await db.commit()
-    except IntegrityError as exc:
-        # A concurrent create won the race on one of the partial unique
-        # indexes -- same answer as the pre-check above.
-        await db.rollback()
-        raise DuplicateIdentifierError("identifier, username or tenant slug already exists") from exc
+    await _commit_new_identity(db, user, actor_id=created_user_id)
     await db.refresh(user)
     logger.info(
         "identity.created", user_id=str(user.id), tenant_id=str(tenant_id),
@@ -224,8 +226,7 @@ async def create_identity_with_id(
         username_normalized=normalize_username(username),
         hashed_password=hashed_password, is_active=is_active,
     )
-    db.add(user)
-    await _commit_new_identity(db)
+    await _commit_new_identity(db, user, actor_id=None, event_type="account_migrated")
     await db.refresh(user)
     logger.info("identity.migrated", user_id=str(user.id))
     return user
@@ -238,17 +239,27 @@ async def get_identity(db: AsyncSession, user_id: uuid.UUID) -> User:
     return user
 
 
-async def _end_refresh_sessions(db: AsyncSession, user_id: uuid.UUID) -> None:
-    """Revoke the user's refresh rows in the caller's transaction (ADMIN_ACTIONS_END_REFRESH_SESSIONS)."""
+async def _end_sessions_for_admin_action(db: AsyncSession, user_id: uuid.UUID, reason: str) -> None:
+    """End the user's sessions in the caller's transaction (ADMIN_ACTIONS_END_REFRESH_SESSIONS)."""
     if settings.ADMIN_ACTIONS_END_REFRESH_SESSIONS:
-        await db.execute(revoke_all_refresh_tokens_stmt(user_id))
+        await session_service.end_all(db, user_id, reason)
 
 
-async def set_active(db: AsyncSession, redis: Redis, *, user_id: uuid.UUID, is_active: bool) -> User:
+async def set_active(
+    db: AsyncSession, redis: Redis, *, user_id: uuid.UUID, is_active: bool, actor_id: uuid.UUID | None = None,
+) -> User:
     user = await get_identity(db, user_id)
+    changed = user.is_active != is_active
     user.is_active = is_active
     if not is_active:
-        await _end_refresh_sessions(db, user_id)
+        await _end_sessions_for_admin_action(db, user_id, "account_disabled")
+    if changed:
+        name = "enabled" if is_active else "disabled"
+        records.record(
+            db, f"account_{name}", user=user, actor_type="service" if actor_id else "system", actor_id=actor_id,
+        )
+        await db.flush()
+        await records.account_event(db, f"account.{name}", user_id)
     await db.commit()
     if not is_active:
         # A deactivated identity must not keep a still-unexpired access
@@ -259,12 +270,19 @@ async def set_active(db: AsyncSession, redis: Redis, *, user_id: uuid.UUID, is_a
     return user
 
 
-async def admin_set_password(db: AsyncSession, redis: Redis, *, user_id: uuid.UUID, new_password: str) -> None:
+async def admin_set_password(
+    db: AsyncSession, redis: Redis, *, user_id: uuid.UUID, new_password: str, actor_id: uuid.UUID | None = None,
+) -> None:
     if len(new_password) < settings.PASSWORD_MIN_LENGTH:
         raise IdentityError(f"password must be at least {settings.PASSWORD_MIN_LENGTH} characters")
     user = await get_identity(db, user_id)
     user.hashed_password = await hash_password_async(new_password)
-    await _end_refresh_sessions(db, user_id)
+    await _end_sessions_for_admin_action(db, user_id, "password_changed")
+    records.record(
+        db, "password_set_by_admin", user=user, actor_type="service" if actor_id else "system", actor_id=actor_id,
+    )
+    await db.flush()
+    await records.account_event(db, "account.password_changed", user_id)
     await db.commit()
     await revoke_user_sessions(redis, str(user_id))
     logger.info("identity.password_admin_set", user_id=str(user_id))

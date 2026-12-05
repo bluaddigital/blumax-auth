@@ -35,7 +35,7 @@ async def create_identity_route(
     try:
         user, temp_password = await identity_service.create_identity(
             db, identifier=body.identifier, password=body.password, username=body.username,
-            tenant_id=body.tenant_id, tenant_slug=body.tenant_slug,
+            tenant_id=body.tenant_id, tenant_slug=body.tenant_slug, created_user_id=caller.id,
         )
     except (identity_service.DuplicateIdentifierError, identity_service.TenantSlugConflictError) as exc:
         raise HTTPException(status.HTTP_409_CONFLICT, str(exc)) from exc
@@ -73,7 +73,7 @@ async def activate_identity_route(
     db: AsyncSession = Depends(get_db), redis: Redis = Depends(get_redis),
 ) -> None:
     try:
-        await identity_service.set_active(db, redis, user_id=identity_id, is_active=True)
+        await identity_service.set_active(db, redis, user_id=identity_id, is_active=True, actor_id=caller.id)
     except identity_service.IdentityNotFoundError as exc:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Identity not found") from exc
 
@@ -85,7 +85,7 @@ async def deactivate_identity_route(
     db: AsyncSession = Depends(get_db), redis: Redis = Depends(get_redis),
 ) -> None:
     try:
-        await identity_service.set_active(db, redis, user_id=identity_id, is_active=False)
+        await identity_service.set_active(db, redis, user_id=identity_id, is_active=False, actor_id=caller.id)
     except identity_service.IdentityNotFoundError as exc:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Identity not found") from exc
 
@@ -97,7 +97,9 @@ async def set_password_route(
     db: AsyncSession = Depends(get_db), redis: Redis = Depends(get_redis),
 ) -> None:
     try:
-        await identity_service.admin_set_password(db, redis, user_id=identity_id, new_password=body.new_password)
+        await identity_service.admin_set_password(
+            db, redis, user_id=identity_id, new_password=body.new_password, actor_id=caller.id,
+        )
     except identity_service.IdentityNotFoundError as exc:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Identity not found") from exc
     except identity_service.IdentityError as exc:

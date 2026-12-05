@@ -29,10 +29,10 @@ from app.core.password_reset import consume_reset_code, mint_reset_code
 from app.core.security import hash_password_async, verify_password_constant_time_async
 from app.core.session_revocation import revoke_user_sessions
 from app.models.user import User
+from app.services import records, session_service
 from app.services.auth_service import (
     find_tenant_user,
     resolve_tenant_ref,
-    revoke_all_refresh_tokens_stmt,
 )
 
 logger = structlog.get_logger(__name__)
@@ -51,13 +51,16 @@ async def change_password(
 
     if not await verify_password_constant_time_async(current_password, user.hashed_password):
         logger.info("password.change.failed", user_id=user_id, reason="wrong_current_password")
+        records.record(db, "password_change", "failure", user=user, reason="wrong_current_password")
+        await db.commit()
         raise PasswordError("Invalid credentials")
 
     if len(new_password) < settings.PASSWORD_MIN_LENGTH:
         raise PasswordError(f"password must be at least {settings.PASSWORD_MIN_LENGTH} characters")
 
     user.hashed_password = await hash_password_async(new_password)
-    await db.execute(revoke_all_refresh_tokens_stmt(user.id))
+    await session_service.end_all(db, user.id, "password_changed")
+    records.record(db, "password_changed", user=user)
     await db.commit()
     await revoke_user_sessions(redis, user_id)
     logger.info("password.change.success", user_id=user_id)
@@ -99,11 +102,14 @@ async def request_password_reset(
                 ).scalar_one_or_none()
     else:
         user = (await db.execute(_global_by_identifier(identifier))).scalar_one_or_none()
-    if user is None or not user.is_active:
+    # An account that never set a password gets in through its invitation, not through a reset.
+    if user is None or not user.is_active or user.hashed_password is None:
         logger.info("password.reset_request.noop", identifier=identifier)
         return None
 
     code = await mint_reset_code(redis, user_id=str(user.id))
+    records.record(db, "password_reset_requested", user=user, actor_type="anonymous")
+    await db.commit()
     logger.info("password.reset_request.issued", user_id=str(user.id))
     return code
 
@@ -123,7 +129,8 @@ async def confirm_password_reset(
         raise PasswordError("Invalid or expired reset code")
 
     user.hashed_password = await hash_password_async(new_password)
-    await db.execute(revoke_all_refresh_tokens_stmt(user.id))
+    await session_service.end_all(db, user.id, "password_changed")
+    records.record(db, "password_reset_completed", user=user)
     await db.commit()
     await revoke_user_sessions(redis, user_id)
     logger.info("password.reset_confirm.success", user_id=user_id)

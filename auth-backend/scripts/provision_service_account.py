@@ -59,6 +59,7 @@ async def create(args: argparse.Namespace) -> None:
             allowed_mint_destinations=args.allowed_mint_destinations.split(",") if args.allowed_mint_destinations else None,
             may_manage_identities=args.may_manage_identities,
             may_manage_grants=args.may_manage_grants,
+            may_provision_tenants=args.may_provision_tenants,
         )
         db.add(account)
         await db.commit()
@@ -72,6 +73,7 @@ async def create(args: argparse.Namespace) -> None:
         print(f"  allowed_mint_destinations: {account.allowed_mint_destinations!r}")
         print(f"  may_manage_identities: {account.may_manage_identities}")
         print(f"  may_manage_grants: {account.may_manage_grants}")
+        print(f"  may_provision_tenants: {account.may_provision_tenants}")
 
 
 async def rotate_secret(args: argparse.Namespace) -> None:
@@ -101,6 +103,7 @@ def main() -> None:
     create_p.add_argument("--may-mint-on-behalf", action="store_true")
     create_p.add_argument("--allowed-mint-destinations", default=None, help="comma-separated, only used with --may-mint-on-behalf")
     create_p.add_argument("--may-manage-identities", action="store_true")
+    create_p.add_argument("--may-provision-tenants", action="store_true")
     create_p.add_argument("--may-manage-grants", action="store_true", help="may push service-account grants (Superadmin job, note 44 S3)")
 
     rotate_p = sub.add_parser("rotate-secret")

@@ -15,6 +15,7 @@ from app.core.security import (
 )
 from app.models.service_account import ServiceAccount
 from app.models.service_account_grant import ServiceAccountGrant
+from app.services import records
 
 logger = structlog.get_logger(__name__)
 
@@ -26,6 +27,15 @@ class ServiceAuthenticationError(Exception):
 class ServiceGrantError(Exception):
     """Authenticated, but not allowed this audience / tenant / action set. One generic message to the caller (no
     hint which part failed or whether a grant exists for another tenant); the precise reason is logged."""
+
+
+async def _record_refusal(db: AsyncSession, account: ServiceAccount | None, reason: str, client_id: str) -> None:
+    records.record(
+        db, "service_sign_in", "failure", actor_type="service" if account is not None else "anonymous",
+        actor_id=account.id if account is not None else None, reason=reason,
+        name_digest=None if account is not None else records.name_digest(client_id),
+    )
+    await db.commit()
 
 
 async def _authenticate(db: AsyncSession, *, client_id: str, client_secret: str) -> ServiceAccount:
@@ -40,10 +50,12 @@ async def _authenticate(db: AsyncSession, *, client_id: str, client_secret: str)
 
     if account is None or not secret_ok:
         logger.info("service_token.failed", client_id=client_id, reason="invalid_credentials")
+        await _record_refusal(db, account, "invalid_credentials", client_id)
         raise ServiceAuthenticationError("Invalid credentials")
 
     if not account.is_active:
         logger.info("service_token.failed", client_id=client_id, reason="inactive")
+        await _record_refusal(db, account, "inactive", client_id)
         raise ServiceAuthenticationError("Service account is deactivated")
     return account
 
