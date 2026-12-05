@@ -9,7 +9,8 @@ import uuid
 
 import structlog
 from redis.asyncio import Redis
-from sqlalchemy import select
+from sqlalchemy import func, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.session_revocation import revoke_user_sessions
@@ -59,6 +60,30 @@ async def sync_user_from_core(
     on EVERY event that carries is_active=False, not only on the True->False transition, so a relay retry after a
     failed marker write repairs the marker (both steps are idempotent). `redis` is optional only so older callers
     keep working; without it the refresh rows are still revoked and an error is logged for the missing marker."""
+    try:
+        await _apply_core_user(
+            db, user_id=user_id, identifier=identifier, username=username,
+            hashed_password=hashed_password, is_active=is_active, redis=redis,
+        )
+    except IntegrityError as exc:
+        await db.rollback()
+        # Only a clash of login names is the relay's terminal 409; anything else (e.g. two deliveries of the same
+        # new user racing) stays an error the relay retries.
+        if "_global_ci" not in str(exc.orig):
+            raise
+        raise UserSyncConflictError("identifier or username already belongs to a different user_id") from exc
+
+
+async def _apply_core_user(
+    db: AsyncSession,
+    *,
+    user_id: uuid.UUID,
+    identifier: str | None,
+    username: str | None,
+    hashed_password: str,
+    is_active: bool | None,
+    redis: Redis | None,
+) -> None:
     existing = await db.get(User, user_id)
 
     if existing is not None and existing.tenant_id is not None:
@@ -83,7 +108,9 @@ async def sync_user_from_core(
         normalized = _normalize_identifier(identifier)
         if normalized != existing.identifier:
             conflict = (
-                await db.execute(select(User).where(User.identifier == normalized, User.tenant_id.is_(None)))
+                await db.execute(select(User).where(
+                    func.lower(User.identifier) == func.lower(normalized), User.tenant_id.is_(None),
+                ))
             ).scalar_one_or_none()
             if conflict is not None and conflict.id != user_id:
                 raise UserSyncConflictError(

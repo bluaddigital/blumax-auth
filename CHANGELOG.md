@@ -2,6 +2,23 @@
 
 Started with 0.5.2; earlier releases are described in their tag commits (`git log v0.5.1`).
 
+## auth-backend: sign-in and session fixes (unreleased)
+
+Service only; the `blumax_auth` package is unchanged. Contains migration `010`.
+
+- **Login names ignore case and outer spaces** for `identifier` too (`username` already did). Global accounts are unique
+  on `lower(identifier)` and `lower(username)`; the identity API stores identifiers in lower case and refuses a name that
+  matches either login name of another account. A clash from Core's user sync is a 409, as other conflicts are.
+- **Failed sign-ins are counted per account**, whichever login name was typed, and a successful sign-in clears the count.
+- **Session clean-up** runs in the service every `SESSION_CLEANUP_INTERVAL_SECONDS` (default 300, 0 = off): refresh rows
+  expired for more than `REFRESH_ROW_RETENTION_DAYS` (default 7) are **deleted**, and expired replay copies are cleared.
+  The first run after deploying removes the existing backlog.
+- The private signing key is parsed once per process, not once per token.
+- The image installs runtime packages only.
+- **Migration `010`** swaps the two case-sensitive unique indexes for case-insensitive ones, makes 9 timestamp columns
+  NOT NULL and adds two indexes. It refuses to run, changing nothing, if global accounts already share a name ignoring
+  case or have spaces around an identifier. Older code runs on the new schema.
+
 ## blumax-auth library 0.6.5: permission catalogue shared between processes (2026-12-03)
 
 - **Shared copy of the permission catalogue** (opt-in, `PERMISSION_CATALOGUE_CACHE_DIR`): found on staging 2 Dec 2026, a service with `PERMISSION_LOCAL_MODE=local`

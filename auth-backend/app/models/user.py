@@ -51,16 +51,15 @@ def normalize_identifier(identifier: str) -> str:
 class User(Base):
     __tablename__ = "users"
     __table_args__ = (
-        # Global (legacy) rows keep today's global uniqueness, now expressed
-        # as partial indexes so tenant-scoped rows are outside them. While
-        # every row has tenant_id IS NULL these are exactly equivalent to the
-        # old ix_users_identifier / ix_users_username unique indexes.
+        # Global (legacy) rows: login names are unique ignoring case (login
+        # ignores it), as partial indexes so tenant-scoped rows are outside
+        # them. The login query uses these two indexes.
         Index(
-            "uq_users_identifier_global", "identifier", unique=True,
+            "uq_users_identifier_global_ci", text("lower(identifier)"), unique=True,
             postgresql_where=text("tenant_id IS NULL"),
         ),
         Index(
-            "uq_users_username_global", "username", unique=True,
+            "uq_users_username_global_ci", text("lower(username)"), unique=True,
             postgresql_where=text("tenant_id IS NULL"),
         ),
         # Tenant-scoped rows: unique per tenant only.

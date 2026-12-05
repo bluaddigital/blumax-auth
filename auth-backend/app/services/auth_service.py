@@ -161,15 +161,19 @@ async def _claims_for_user(
 
 
 def _legacy_user_stmt(identifier: str):
-    # `identifier` (email) matches exactly, unchanged -- `username` matches
-    # case-insensitively, mirroring Core's own get_by_identifier so an
-    # account migrated from Core keeps logging in the same way it always
-    # did there, by either email or username. Global (tenant_id IS NULL)
-    # rows only: a tenant-scoped account is never reachable without naming
-    # its tenant (and the same username may exist in several tenants).
-    return select(User).where(
-        User.tenant_id.is_(None),
-        or_(User.identifier == identifier, func.lower(User.username) == identifier.strip().lower()),
+    # Either login name, ignoring case and outer spaces, as Core's own
+    # get_by_identifier does, so an account migrated from Core keeps logging
+    # in the way it always did there. Global (tenant_id IS NULL) rows only: a
+    # tenant-scoped account is never reachable without naming its tenant (and
+    # the same username may exist in several tenants). One row at most: where
+    # one account's username equals another's identifier, the identifier wins.
+    name = func.lower(identifier.strip())
+    by_identifier = func.lower(User.identifier) == name
+    return (
+        select(User)
+        .where(User.tenant_id.is_(None), or_(by_identifier, func.lower(User.username) == name))
+        .order_by(by_identifier.desc())
+        .limit(1)
     )
 
 
@@ -217,13 +221,11 @@ async def login(
             redis=redis,
         )
 
-    failure_key = _account_failure_key(None, identifier)
+    user = (await db.execute(_legacy_user_stmt(identifier))).scalar_one_or_none()
+    failure_key = _account_failure_key(None, identifier, user)
     if await _account_failures(redis, failure_key) >= settings.LOGIN_ACCOUNT_FAILURE_LIMIT:
         logger.info("login.failed", identifier=identifier, reason="account_throttled")
         raise AccountLoginThrottledError("Too many failed login attempts; try again later")
-
-    result = await db.execute(_legacy_user_stmt(identifier))
-    user = result.scalar_one_or_none()
 
     # Constant-work password check regardless of whether `user` exists --
     # closes the timing side-channel found in the prior Core audit.
@@ -240,6 +242,7 @@ async def login(
         logger.info("login.failed", identifier=identifier, reason="inactive")
         raise AuthenticationError("Account is deactivated")
 
+    await _clear_account_failures(redis, failure_key)
     membership_claims = await _resolve_membership_claims(
         db, user_id=user.id, requested_tenant_id=tenant_id,
     )
@@ -279,7 +282,12 @@ async def _issue_pair(
     return access_token, refresh_token
 
 
-def _account_failure_key(tenant_id: uuid.UUID | None, identifier: str) -> str:
+def _account_failure_key(tenant_id: uuid.UUID | None, identifier: str, user: User | None) -> str:
+    """One counter per account, whichever of its login names was typed. A name
+    that matches no account is counted by itself, so it is throttled the same
+    way and the answer does not show whether the account exists."""
+    if user is not None:
+        return f"rate_limit:login-account:user:{user.id}"
     digest = hashlib.sha256(normalize_identifier(identifier).encode()).hexdigest()[:32]
     return f"rate_limit:login-account:{tenant_id or 'unknown'}:{digest}"
 
@@ -305,6 +313,15 @@ async def _record_account_failure(redis: Redis | None, key: str) -> None:
         logger.warning("login.account_limit_unavailable")
 
 
+async def _clear_account_failures(redis: Redis | None, key: str) -> None:
+    if redis is None:
+        return
+    try:
+        await redis.delete(key)
+    except RedisError:
+        logger.warning("login.account_limit_unavailable")
+
+
 async def _login_in_tenant(
     db: AsyncSession, *, identifier: str, password: str, tenant: str,
     requested_tenant_id: uuid.UUID | None,
@@ -312,17 +329,17 @@ async def _login_in_tenant(
     redis: Redis | None = None,
 ) -> tuple[str, str]:
     resolved = await resolve_tenant_ref(db, tenant)
-    # Unknown hospital codes share one counter per identifier, so the
-    # answer for a wrong code and a wrong password stays the same.
-    failure_key = _account_failure_key(resolved, identifier)
-    if await _account_failures(redis, failure_key) >= settings.LOGIN_ACCOUNT_FAILURE_LIMIT:
-        logger.info("login.failed", identifier=identifier, reason="account_throttled", tenant_scoped=True)
-        raise AccountLoginThrottledError("Too many failed login attempts; try again later")
     user: User | None = None
     if resolved is not None and (requested_tenant_id is None or requested_tenant_id == resolved):
         user = await find_tenant_user(db, tenant_id=resolved, identifier=identifier)
         if user is None:
             user = (await db.execute(_legacy_user_stmt(identifier))).scalar_one_or_none()
+    # Unknown hospital codes share one counter per identifier, so the
+    # answer for a wrong code and a wrong password stays the same.
+    failure_key = _account_failure_key(resolved, identifier, user)
+    if await _account_failures(redis, failure_key) >= settings.LOGIN_ACCOUNT_FAILURE_LIMIT:
+        logger.info("login.failed", identifier=identifier, reason="account_throttled", tenant_scoped=True)
+        raise AccountLoginThrottledError("Too many failed login attempts; try again later")
 
     # Same constant-work password check as the legacy path, whether or not
     # the tenant or the account exists.
@@ -349,11 +366,7 @@ async def _login_in_tenant(
         db, user=user, claims=claims, user_agent=user_agent, ip_address=ip_address,
         bound_tenant_id=resolved,
     )
-    if redis is not None:
-        try:
-            await redis.delete(failure_key)
-        except RedisError:
-            logger.warning("login.account_limit_unavailable")
+    await _clear_account_failures(redis, failure_key)
     logger.info(
         "login.success", user_id=str(user.id), tenant_id=str(resolved),
         account_kind="tenant" if user.tenant_id is not None else "global",

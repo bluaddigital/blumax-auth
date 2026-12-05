@@ -21,7 +21,7 @@ import uuid
 
 import structlog
 from redis.asyncio import Redis
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
@@ -63,6 +63,13 @@ async def change_password(
     logger.info("password.change.success", user_id=user_id)
 
 
+def _global_by_identifier(identifier: str):
+    """The global account with this identifier, ignoring case and outer spaces (as login does)."""
+    return select(User).where(
+        User.tenant_id.is_(None), func.lower(User.identifier) == func.lower(identifier.strip()),
+    )
+
+
 async def request_password_reset(
     db: AsyncSession, redis: Redis, *, identifier: str, tenant: str | None = None,
 ) -> str | None:
@@ -88,11 +95,10 @@ async def request_password_reset(
             user = await find_tenant_user(db, tenant_id=resolved, identifier=identifier)
             if user is None:
                 user = (
-                    await db.execute(select(User).where(User.identifier == identifier, User.tenant_id.is_(None)))
+                    await db.execute(_global_by_identifier(identifier))
                 ).scalar_one_or_none()
     else:
-        result = await db.execute(select(User).where(User.identifier == identifier, User.tenant_id.is_(None)))
-        user = result.scalar_one_or_none()
+        user = (await db.execute(_global_by_identifier(identifier))).scalar_one_or_none()
     if user is None or not user.is_active:
         logger.info("password.reset_request.noop", identifier=identifier)
         return None

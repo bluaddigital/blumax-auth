@@ -14,7 +14,7 @@ import uuid
 
 import structlog
 from redis.asyncio import Redis
-from sqlalchemy import or_, select
+from sqlalchemy import func, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -54,6 +54,38 @@ def _generate_temp_password() -> str:
     return secrets.token_urlsafe(18)
 
 
+async def _free_global_names(
+    db: AsyncSession, identifier: str, username: str | None,
+) -> tuple[str, str | None]:
+    """The names a new global account will be stored under, or DuplicateIdentifierError. Login ignores case and
+    accepts either name, so neither may match EITHER login name of another global account."""
+    identifier = normalize_identifier(identifier)
+    if not identifier:
+        raise IdentityError("identifier must not be blank")
+    username = (username or "").strip() or None
+    for label, value in (("identifier", identifier), ("username", username)):
+        if value is None:
+            continue
+        name = func.lower(value)
+        taken = await db.execute(
+            select(User.id).where(
+                User.tenant_id.is_(None),
+                or_(func.lower(User.identifier) == name, func.lower(User.username) == name),
+            ).limit(1)
+        )
+        if taken.scalar_one_or_none() is not None:
+            raise DuplicateIdentifierError(f"{label} already exists: {value!r}")
+    return identifier, username
+
+
+async def _commit_new_identity(db: AsyncSession) -> None:
+    try:
+        await db.commit()
+    except IntegrityError as exc:  # a concurrent create won the race on a unique index
+        await db.rollback()
+        raise DuplicateIdentifierError("identifier, username or id already exists") from exc
+
+
 async def create_identity(
     db: AsyncSession, *, identifier: str, password: str | None,
     username: str | None = None, created_user_id: uuid.UUID | None = None,
@@ -67,15 +99,7 @@ async def create_identity(
     if tenant_slug is not None:
         raise IdentityError("tenant_slug requires tenant_id")
 
-    existing = await db.execute(select(User).where(User.identifier == identifier, User.tenant_id.is_(None)))
-    if existing.scalar_one_or_none() is not None:
-        raise DuplicateIdentifierError(f"identifier already exists: {identifier!r}")
-    if username is not None:
-        existing_username = await db.execute(
-            select(User).where(User.username == username, User.tenant_id.is_(None))
-        )
-        if existing_username.scalar_one_or_none() is not None:
-            raise DuplicateIdentifierError(f"username already exists: {username!r}")
+    identifier, username = await _free_global_names(db, identifier, username)
 
     temp_password = None
     if password is None:
@@ -90,7 +114,7 @@ async def create_identity(
         hashed_password=await hash_password_async(raw_password), is_active=True,
     )
     db.add(user)
-    await db.commit()
+    await _commit_new_identity(db)
     await db.refresh(user)
     logger.info("identity.created", user_id=str(user.id), created_by=str(created_user_id) if created_user_id else None)
     return user, temp_password
@@ -193,15 +217,7 @@ async def create_identity_with_id(
     PHASE5_BLUMAX_AUTH_CAPABILITY_COMPLETION.md's identity-migration
     section). `hashed_password` is accepted pre-hashed (a byte-copy of an
     existing bcrypt hash), never re-hashed here."""
-    existing = await db.execute(select(User).where(User.identifier == identifier, User.tenant_id.is_(None)))
-    if existing.scalar_one_or_none() is not None:
-        raise DuplicateIdentifierError(f"identifier already exists: {identifier!r}")
-    if username is not None:
-        existing_username = await db.execute(
-            select(User).where(User.username == username, User.tenant_id.is_(None))
-        )
-        if existing_username.scalar_one_or_none() is not None:
-            raise DuplicateIdentifierError(f"username already exists: {username!r}")
+    identifier, username = await _free_global_names(db, identifier, username)
 
     user = User(
         id=user_id, identifier=identifier, username=username,
@@ -209,7 +225,7 @@ async def create_identity_with_id(
         hashed_password=hashed_password, is_active=is_active,
     )
     db.add(user)
-    await db.commit()
+    await _commit_new_identity(db)
     await db.refresh(user)
     logger.info("identity.migrated", user_id=str(user.id))
     return user
