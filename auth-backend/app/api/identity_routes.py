@@ -9,9 +9,12 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.api.deps import get_db, get_redis, require_service_account
 from app.models.service_account import ServiceAccount
 from app.schemas.identity import (
-    CreateIdentityRequest, CreateIdentityResponse, IdentityResponse, SetPasswordRequest,
+    CreateIdentityRequest,
+    CreateIdentityResponse,
+    IdentityResponse,
+    SetPasswordRequest,
 )
-from app.services import identity_service
+from app.services import identity_service, mfa_service
 
 identity_router = APIRouter(prefix="/admin/identities", tags=["identity-admin"])
 
@@ -104,3 +107,16 @@ async def set_password_route(
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Identity not found") from exc
     except identity_service.IdentityError as exc:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, str(exc)) from exc
+
+
+@identity_router.delete("/{identity_id}/second-factor", status_code=status.HTTP_204_NO_CONTENT)
+async def reset_identity_second_factor_route(
+    identity_id: uuid.UUID,
+    caller: ServiceAccount = Depends(_require_identity_scope),
+    db: AsyncSession = Depends(get_db), redis: Redis = Depends(get_redis),
+) -> None:
+    try:
+        user = await identity_service.get_identity(db, identity_id)
+    except identity_service.IdentityNotFoundError as exc:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Identity not found") from exc
+    await mfa_service.reset_by_administrator(db, redis, user, actor_id=caller.id)

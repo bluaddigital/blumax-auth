@@ -8,6 +8,8 @@ the timing-safe password check (see security.py).
 from __future__ import annotations
 
 import hashlib
+import json
+import secrets
 import uuid
 from datetime import UTC, datetime, timedelta
 
@@ -23,15 +25,17 @@ from app.core.security import (
     create_access_token,
     create_refresh_token,
     decode_token,
+    hash_password_async,
+    needs_rehash,
     verify_password_constant_time_async,
 )
 from app.core.session_revocation import is_session_revoked, revoke_user_sessions
 from app.models.refresh_token import RefreshToken
 from app.models.session import AuthSession
-from app.services import records, refresh_replay, session_service
 from app.models.tenant_membership import TenantMembership
 from app.models.tenant_namespace import TenantNamespace, normalize_slug
 from app.models.user import User, normalize_identifier
+from app.services import mfa_service, records, refresh_replay, session_service
 
 logger = structlog.get_logger(__name__)
 
@@ -48,6 +52,18 @@ class AuthenticationError(Exception):
 
 class AccountLoginThrottledError(AuthenticationError):
     """Too many failed logins for one identifier in one tenant."""
+
+
+class SecondFactorRequired(Exception):
+    """The password was right; the sign-in is finished with `challenge` and a code."""
+
+    def __init__(self, challenge: str) -> None:
+        self.challenge = challenge
+        super().__init__("A second factor is required")
+
+
+class SecondFactorUnreachable(Exception):
+    """Redis cannot hold the half-finished sign-in. Never treated as 'no second factor needed'."""
 
 
 class TenantSelectionRequiredError(Exception):
@@ -213,6 +229,88 @@ async def find_tenant_user(db: AsyncSession, *, tenant_id: uuid.UUID, identifier
     return rows[0] if rows else None
 
 
+async def _upgrade_hash(user: User, password: str) -> None:
+    """Re-hash a password that just verified, for accounts Auth owns. Saved with the sign-in that follows. Accounts
+    copied from Core keep Core's hash: a different one would look like a password change at the next copy."""
+    if user.tenant_id is not None and needs_rehash(user.hashed_password):
+        user.hashed_password = await hash_password_async(password)
+
+
+def _challenge_key(challenge: str) -> str:
+    return f"mfa_challenge:{hashlib.sha256(challenge.encode()).hexdigest()}"
+
+
+async def _stop_for_second_factor(
+    db: AsyncSession, redis: Redis | None, *, user: User, requested_tenant_id: uuid.UUID | None,
+    bound_tenant_id: uuid.UUID | None = None,
+) -> None:
+    """Raises SecondFactorRequired for an account that has one; returns for one that has none."""
+    if not await mfa_service.has_second_factor(db, user.id):
+        return
+    if redis is None:
+        raise SecondFactorUnreachable()
+    challenge = secrets.token_urlsafe(32)
+    state = {
+        "user": str(user.id),
+        "tenant": str(requested_tenant_id) if requested_tenant_id else None,
+        "bound": str(bound_tenant_id) if bound_tenant_id else None,
+    }
+    try:
+        await redis.set(_challenge_key(challenge), json.dumps(state), ex=settings.MFA_CHALLENGE_TTL_SECONDS)
+    except RedisError as exc:
+        raise SecondFactorUnreachable() from exc
+    await db.commit()  # keeps a re-hashed password
+    raise SecondFactorRequired(challenge)
+
+
+async def complete_second_factor(
+    db: AsyncSession, redis: Redis, *, challenge: str, code: str | None = None, recovery_code: str | None = None,
+    user_agent: str | None = None, ip_address: str | None = None,
+) -> tuple[str, str]:
+    """Finishes a sign-in with an authenticator code or a recovery code. A challenge allows a few tries and succeeds
+    once; wrong codes also count against the account, whatever the challenge."""
+    key = _challenge_key(challenge)
+    try:
+        raw = await redis.get(key)
+        if raw is None:
+            raise AuthenticationError("Sign-in has expired; start again")
+        tries = await redis.incr(f"{key}:tries")
+        await redis.expire(f"{key}:tries", settings.MFA_CHALLENGE_TTL_SECONDS)
+    except RedisError as exc:
+        raise SecondFactorUnreachable() from exc
+    if tries > settings.MFA_CHALLENGE_MAX_ATTEMPTS:
+        await redis.delete(key)
+        raise AccountLoginThrottledError("Too many wrong codes; sign in again")
+    state = json.loads(raw)
+    user = await db.get(User, uuid.UUID(state["user"]))
+    if user is None or not user.is_active:
+        raise AuthenticationError("Account is deactivated")
+    failure_key = f"rate_limit:login-factor:{user.id}"
+    if await _account_failures(redis, failure_key) >= settings.LOGIN_ACCOUNT_FAILURE_LIMIT:
+        raise AccountLoginThrottledError("Too many failed login attempts; try again later")
+
+    requested = uuid.UUID(state["tenant"]) if state["tenant"] else None
+    bound = uuid.UUID(state["bound"]) if state["bound"] else None
+    if recovery_code:
+        method, passed = "rc", await mfa_service.use_recovery_code(db, user.id, recovery_code)
+    else:
+        method, passed = "otp", await mfa_service.check_totp(db, user.id, code or "")
+    if not passed:
+        await _record_account_failure(redis, failure_key)
+        await _refuse_sign_in(db, identifier=user.identifier, user=user, reason="wrong_second_factor", tenant_id=bound)
+        raise AuthenticationError("Invalid code")
+    if await redis.delete(key) != 1:
+        raise AuthenticationError("Sign-in has expired; start again")
+
+    claims = await _claims_or_refusal(db, user=user, identifier=user.identifier, requested_tenant_id=requested)
+    await _clear_account_failures(redis, failure_key)
+    await _clear_account_failures(redis, _account_failure_key(bound, user.identifier, user))
+    return await issue_session(
+        db, user=user, claims=claims, amr=["pwd", method], user_agent=user_agent, ip_address=ip_address,
+        bound_tenant_id=bound,
+    )
+
+
 async def _claims_or_refusal(
     db: AsyncSession, *, user: User, identifier: str, requested_tenant_id: uuid.UUID | None,
 ) -> dict | None:
@@ -269,8 +367,10 @@ async def login(
         await _refuse_sign_in(db, identifier=identifier, user=user, reason="inactive")
         raise AuthenticationError("Account is deactivated")
 
-    await _clear_account_failures(redis, failure_key)
     membership_claims = await _claims_or_refusal(db, user=user, identifier=identifier, requested_tenant_id=tenant_id)
+    await _upgrade_hash(user, password)
+    await _stop_for_second_factor(db, redis, user=user, requested_tenant_id=tenant_id)
+    await _clear_account_failures(redis, failure_key)
     pair = await issue_session(
         db, user=user, claims=membership_claims, amr=["pwd"], user_agent=user_agent, ip_address=ip_address,
         tenant_id=tenant_id,
@@ -401,6 +501,8 @@ async def _login_in_tenant(
     # (_resolve_membership_claims raises otherwise) -- either way the token
     # carries exactly the tenant the login named.
     claims = await _claims_or_refusal(db, user=user, identifier=identifier, requested_tenant_id=resolved)
+    await _upgrade_hash(user, password)
+    await _stop_for_second_factor(db, redis, user=user, requested_tenant_id=resolved, bound_tenant_id=resolved)
     # The session is bound to the tenant the login named: its refresh
     # token carries it, so a later refresh cannot re-bind a global legacy
     # account to another of its tenants (no cross-tenant switching).
@@ -449,6 +551,9 @@ async def mint_for_verified_identity(
         raise AuthenticationError("No such user")
     if not user.is_active:
         raise AuthenticationError("Account is deactivated")
+    if await mfa_service.has_second_factor(db, user.id):
+        # Core checked a password only. Minting here would walk round the second factor.
+        raise AuthenticationError("This account signs in with a second factor")
 
     membership_claims = await _claims_for_user(db, user=user, requested_tenant_id=tenant_id)
     pair = await issue_session(

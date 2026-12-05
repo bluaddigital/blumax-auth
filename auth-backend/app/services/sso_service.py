@@ -14,7 +14,7 @@ from app.core.security import create_access_token
 from app.core.sso_code import mint_code, consume_code
 from app.models.service_account import ServiceAccount
 from app.models.user import User
-from app.services import auth_service
+from app.services import auth_service, mfa_service
 
 logger = structlog.get_logger(__name__)
 
@@ -54,6 +54,10 @@ async def mint_code_on_behalf(
         # Same generic failure as every other SSO rejection -- confirms
         # nothing about which identities exist to a caller probing ids.
         raise SsoError("User not found or inactive")
+
+    if await mfa_service.has_second_factor(db, user.id):
+        # A service vouching for someone would walk round their second factor.
+        raise SsoError("User signs in with a second factor")
 
     code = await mint_code(
         redis, user_id=target_user_id, destination_app=destination_app, issued_by=caller.name,

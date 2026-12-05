@@ -19,11 +19,12 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
+from app.core.password_rules import PasswordRejected, check_new_password
 from app.core.security import hash_password_async
 from app.core.session_revocation import revoke_user_sessions
 from app.models.tenant_namespace import TenantNamespace, normalize_slug
 from app.models.user import User, normalize_identifier, normalize_username
-from app.services import records, session_service
+from app.services import mfa_service, records, session_service
 
 logger = structlog.get_logger(__name__)
 
@@ -190,6 +191,10 @@ async def _create_tenant_identity(
         raw_password = temp_password
     else:
         raw_password = password
+        try:
+            check_new_password(password, strict=True, context=(norm_identifier, norm_username, tenant_slug))
+        except PasswordRejected as exc:
+            raise IdentityError(str(exc)) from exc
 
     user = User(
         id=uuid.uuid4(), tenant_id=tenant_id, identifier=norm_identifier,
@@ -273,9 +278,11 @@ async def set_active(
 async def admin_set_password(
     db: AsyncSession, redis: Redis, *, user_id: uuid.UUID, new_password: str, actor_id: uuid.UUID | None = None,
 ) -> None:
-    if len(new_password) < settings.PASSWORD_MIN_LENGTH:
-        raise IdentityError(f"password must be at least {settings.PASSWORD_MIN_LENGTH} characters")
     user = await get_identity(db, user_id)
+    try:
+        await mfa_service.require_acceptable_password(db, user, new_password)
+    except PasswordRejected as exc:
+        raise IdentityError(str(exc)) from exc
     user.hashed_password = await hash_password_async(new_password)
     await _end_sessions_for_admin_action(db, user_id, "password_changed")
     records.record(

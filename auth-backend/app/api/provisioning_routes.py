@@ -15,6 +15,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.api.deps import get_db, get_redis, require_service_account
 from app.core.rate_limit import RateLimitExceeded, check_rate_limit
 from app.models.service_account import ServiceAccount
+from app.models.user import User
+from app.services import mfa_service
 from app.services import provisioning_service as provisioning
 
 provisioning_router = APIRouter(prefix="/admin/tenants", tags=["provisioning"])
@@ -139,6 +141,18 @@ async def reissue_route(
         return _invitation_out(await provisioning.reissue(db, tenant_id=tenant_id, user_id=user_id, caller=caller))
     except provisioning.ProvisioningError as exc:
         raise _refusal(exc) from exc
+
+
+@provisioning_router.delete("/{tenant_id}/users/{user_id}/second-factor", status_code=status.HTTP_204_NO_CONTENT)
+async def reset_second_factor_route(
+    tenant_id: uuid.UUID, user_id: uuid.UUID,
+    caller: ServiceAccount = Depends(_require_provisioning),
+    db: AsyncSession = Depends(get_db), redis: Redis = Depends(get_redis),
+) -> None:
+    user = await db.get(User, user_id)
+    if user is None or user.tenant_id != tenant_id:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "no such account in this tenant")
+    await mfa_service.reset_by_administrator(db, redis, user, actor_id=caller.id)
 
 
 @invitation_router.post("/accept", status_code=status.HTTP_204_NO_CONTENT)

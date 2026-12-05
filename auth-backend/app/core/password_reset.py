@@ -34,6 +34,14 @@ async def mint_reset_code(redis: Redis, *, user_id: str) -> str:
     return code
 
 
+async def peek_reset_code(redis: Redis, code: str) -> str | None:
+    """Whose code this is, without using it up -- so a refused new password does not cost the code."""
+    try:
+        return await redis.get(_key(code))
+    except Exception as exc:
+        raise PasswordResetUnavailableError("Redis unavailable while reading reset code") from exc
+
+
 async def consume_reset_code(redis: Redis, code: str) -> str | None:
     """Returns the user_id the code was minted for, or None for an
     unknown/expired/already-used code -- single-use via atomic GETDEL,

@@ -16,6 +16,8 @@ import uuid
 from datetime import UTC, datetime, timedelta
 from typing import Any, Literal
 
+from argon2 import PasswordHasher
+from argon2.exceptions import InvalidHashError, VerificationError
 from jose import JWTError, jwt
 from passlib.context import CryptContext
 
@@ -31,12 +33,31 @@ _pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
 _DUMMY_HASH = _pwd_context.hash("not-a-real-password-just-for-constant-time-padding")
 
 
+# OWASP's Argon2id baseline: 19 MiB, 2 passes, 1 lane.
+_argon2 = PasswordHasher(time_cost=2, memory_cost=19456, parallelism=1)
+_ARGON2_DUMMY = _argon2.hash("not-a-real-password-just-for-constant-time-padding")
+
+
 def hash_password(raw: str) -> str:
+    if settings.PASSWORD_HASH_SCHEME == "argon2id":
+        return _argon2.hash(raw)
     return _pwd_context.hash(raw)
 
 
 def verify_password(raw: str, hashed: str) -> bool:
+    if hashed.startswith("$argon2"):
+        try:
+            return _argon2.verify(hashed, raw)
+        except (VerificationError, InvalidHashError):
+            return False
     return _pwd_context.verify(raw, hashed)
+
+
+def needs_rehash(hashed: str) -> bool:
+    """Whether a password that just verified should be stored again under the current scheme. Never back to bcrypt."""
+    if settings.PASSWORD_HASH_SCHEME != "argon2id":
+        return False
+    return not hashed.startswith("$argon2") or _argon2.check_needs_rehash(hashed)
 
 
 def verify_password_constant_time(raw: str, hashed: str | None) -> bool:
@@ -52,7 +73,8 @@ def verify_password_constant_time(raw: str, hashed: str | None) -> bool:
     never reports a match against the dummy hash as success.
     """
     is_real_user = hashed is not None
-    result = _pwd_context.verify(raw, hashed if is_real_user else _DUMMY_HASH)
+    dummy = _ARGON2_DUMMY if settings.PASSWORD_HASH_SCHEME == "argon2id" else _DUMMY_HASH
+    result = verify_password(raw, hashed if is_real_user else dummy)
     return result if is_real_user else False
 
 

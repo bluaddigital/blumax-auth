@@ -16,12 +16,14 @@ from fastapi.middleware.cors import CORSMiddleware
 from app.api.grant_routes import grant_router
 from app.api.identity_routes import identity_router
 from app.api.internal_routes import internal_router
+from app.api.mfa_routes import mfa_router
 from app.api.password_routes import password_router
 from app.api.provisioning_routes import invitation_router, provisioning_router
 from app.api.routes import health_router, jwks_router, router
 from app.api.service_routes import service_router
 from app.api.session_routes import session_router
 from app.api.sso_routes import sso_router
+from app.core import mfa_keys
 from app.core.config import settings
 from app.core.database import AsyncSessionLocal
 from app.core.log_safety import exception_processor, redact_sensitive_keys
@@ -48,6 +50,8 @@ structlog.configure(
 
 @contextlib.asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+    if settings.MFA_SECRET_KEY_FILE.strip():
+        mfa_keys.keys()  # a bad key file stops the start, not a later sign-in
     task = None
     if settings.SESSION_CLEANUP_INTERVAL_SECONDS > 0:
         task = asyncio.create_task(session_cleanup.run_periodically(
@@ -96,6 +100,7 @@ def create_app() -> FastAPI:
     app.include_router(grant_router)
     app.include_router(internal_router)
     app.include_router(session_router)
+    app.include_router(mfa_router)
     app.include_router(provisioning_router)
     app.include_router(invitation_router)
     app.add_middleware(CallerContextMiddleware)

@@ -26,6 +26,13 @@ class TokenResponse(BaseModel):
     token_type: str = "bearer"
 
 
+class SecondFactorRequest(BaseModel):
+    challenge: str
+    # One of the two.
+    code: str | None = None
+    recovery_code: str | None = None
+
+
 class RefreshRequest(BaseModel):
     refresh_token: str
     # The tenant binding is preserved across a refresh -- see Core's own

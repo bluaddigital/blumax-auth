@@ -25,11 +25,12 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
-from app.core.password_reset import consume_reset_code, mint_reset_code
+from app.core.password_reset import consume_reset_code, mint_reset_code, peek_reset_code
+from app.core.password_rules import PasswordRejected
 from app.core.security import hash_password_async, verify_password_constant_time_async
 from app.core.session_revocation import revoke_user_sessions
 from app.models.user import User
-from app.services import records, session_service
+from app.services import mfa_service, records, session_service
 from app.services.auth_service import (
     find_tenant_user,
     resolve_tenant_ref,
@@ -40,6 +41,13 @@ logger = structlog.get_logger(__name__)
 
 class PasswordError(Exception):
     pass
+
+
+async def _require_acceptable(db: AsyncSession, user: User, password: str) -> None:
+    try:
+        await mfa_service.require_acceptable_password(db, user, password)
+    except PasswordRejected as exc:
+        raise PasswordError(str(exc)) from exc
 
 
 async def change_password(
@@ -55,8 +63,7 @@ async def change_password(
         await db.commit()
         raise PasswordError("Invalid credentials")
 
-    if len(new_password) < settings.PASSWORD_MIN_LENGTH:
-        raise PasswordError(f"password must be at least {settings.PASSWORD_MIN_LENGTH} characters")
+    await _require_acceptable(db, user, new_password)
 
     user.hashed_password = await hash_password_async(new_password)
     await session_service.end_all(db, user.id, "password_changed")
@@ -117,15 +124,12 @@ async def request_password_reset(
 async def confirm_password_reset(
     db: AsyncSession, redis: Redis, *, reset_code: str, new_password: str,
 ) -> None:
-    if len(new_password) < settings.PASSWORD_MIN_LENGTH:
-        raise PasswordError(f"password must be at least {settings.PASSWORD_MIN_LENGTH} characters")
-
-    user_id = await consume_reset_code(redis, reset_code)
-    if user_id is None:
-        raise PasswordError("Invalid or expired reset code")
-
-    user = await db.get(User, uuid.UUID(user_id))
+    user_id = await peek_reset_code(redis, reset_code)
+    user = await db.get(User, uuid.UUID(user_id)) if user_id is not None else None
     if user is None or not user.is_active:
+        raise PasswordError("Invalid or expired reset code")
+    await _require_acceptable(db, user, new_password)
+    if await consume_reset_code(redis, reset_code) != user_id:  # used by another request meanwhile
         raise PasswordError("Invalid or expired reset code")
 
     user.hashed_password = await hash_password_async(new_password)
