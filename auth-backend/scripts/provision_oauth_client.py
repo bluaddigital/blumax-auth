@@ -43,7 +43,8 @@ _AUDIENCE = re.compile(r"^blumax-[a-z0-9-]{2,50}$")
 def _check(args: argparse.Namespace) -> None:
     if not _ID.match(args.client_id):
         raise SystemExit("client-id: lower-case letters, digits and hyphens, 3 to 64")
-    for uri in (args.redirect_uri or []) + (args.post_logout_redirect_uri or []):
+    # `disable` and `rotate-secret` take no addresses: the parser does not define them for those commands
+    for uri in (getattr(args, "redirect_uri", None) or []) + (getattr(args, "post_logout_redirect_uri", None) or []):
         if not valid_registered_uri(uri):
             raise SystemExit(f"not an acceptable address (https, no fragment; http only for localhost): {uri}")
     if getattr(args, "audience", None) and not _AUDIENCE.match(args.audience):

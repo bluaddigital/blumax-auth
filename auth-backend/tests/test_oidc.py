@@ -402,3 +402,23 @@ async def test_the_published_signing_keys_can_be_cached_for_a_short_time(client)
     r = await client.get("/.well-known/jwks.json")
     assert r.status_code == 200 and r.json()["keys"]
     assert r.headers["cache-control"] == "public, max-age=300"
+
+
+async def test_the_client_script_can_disable_a_client_and_rotate_its_secret(client, product, db_session):
+    """`disable` crashed on a missing --redirect-uri attribute (found when the staging clean-up did not disable the test
+    clients)."""
+    import argparse
+
+    from scripts.provision_oauth_client import run
+
+    await run(argparse.Namespace(command="disable", client_id="doctor-portal"))
+    await db_session.refresh(product)
+    assert product.status == "disabled"
+    r = await _authorize(client, _pkce()[1])
+    assert r.status_code == 400   # a disabled client is not offered to anybody
+    product.status = "active"
+    product.secret_hash = "x"
+    await db_session.commit()
+    await run(argparse.Namespace(command="rotate-secret", client_id="doctor-portal"))
+    await db_session.refresh(product)
+    assert product.secret_hash != "x"
