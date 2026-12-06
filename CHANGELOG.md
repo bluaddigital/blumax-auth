@@ -12,6 +12,8 @@ factor turns it off for them**, because older code does not ask for it.
   answers **403 `SECOND_FACTOR_REQUIRED`** with a `challenge`, finished at `POST /auth/login/mfa`. No application has
   a screen for this yet. Secrets are encrypted with the key in `MFA_SECRET_KEY_FILE`; without the file nobody can set
   one up. Nobody is required to have one yet.
+- A second factor belongs to **one account**, which belongs to one organisation: the same person's accounts in other
+  organisations have their own (or none), and nothing links them.
 - **No way round it:** tokens minted on Core's word and service-issued sign-in codes are refused for such an account.
   It protects only sign-ins made through Auth; Core's own sign-in is unaffected.
 - **Lost device:** `DELETE /admin/tenants/{tenant_id}/users/{user_id}/second-factor` (control plane) or
