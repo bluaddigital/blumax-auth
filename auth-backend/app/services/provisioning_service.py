@@ -28,12 +28,14 @@ from app.models.invitation import Invitation
 from app.models.outbox import OutboxEvent, ProcessedEvent
 from app.models.service_account import ServiceAccount
 from app.models.tenant_namespace import TenantNamespace, normalize_slug
-from app.models.user import User, normalize_identifier, normalize_username
+from app.models.user import User, normalize_identifier
 from app.services import mfa_service, records, session_service
 from app.services.identity_service import (
     DuplicateIdentifierError,
+    IdentityError,
     TenantScopedIdentityDisabledError,
-    tenant_name_taken,
+    username_in_use,
+    valid_new_username,
 )
 
 logger = structlog.get_logger(__name__)
@@ -147,7 +149,7 @@ def _new_invitation(db: AsyncSession, *, user: User, purpose: str, caller: Servi
 
 
 async def invite(
-    db: AsyncSession, *, tenant_id: uuid.UUID, request_id: uuid.UUID, email: str, username: str | None,
+    db: AsyncSession, *, tenant_id: uuid.UUID, request_id: uuid.UUID, email: str, username: str,
     first_administrator: bool, caller: ServiceAccount,
 ) -> Issued:
     """A new account in one tenant, without a password, and the invitation that lets its owner set one. Repeating a
@@ -164,15 +166,22 @@ async def invite(
     address = normalize_identifier(email)
     if address.count("@") != 1 or any(c.isspace() for c in address) or address.startswith("@") or address.endswith("@"):
         raise ProvisioningError("email is not an e-mail address")
-    short = normalize_username(username)
-    if short is not None and "@" in short and short != address:
-        raise ProvisioningError("a username may not contain @")
-    if await tenant_name_taken(db, tenant_id, {address} | ({short} if short else set())):
-        raise ProvisioningConflict("e-mail or username already exists in this tenant")
+    try:
+        short = valid_new_username(username)
+    except IdentityError as exc:
+        raise ProvisioningError(str(exc)) from exc
+    # The username is the login name and is unique across the platform; the e-mail only inside this organisation.
+    if await username_in_use(db, short):
+        raise ProvisioningConflict("username already exists")
+    same_email = (
+        await db.execute(select(User.id).where(User.tenant_id == tenant_id, User.identifier == address).limit(1))
+    ).scalar_one_or_none()
+    if same_email is not None:
+        raise ProvisioningConflict("e-mail already exists in this organisation")
 
     user = User(
         id=uuid.uuid4(), tenant_id=tenant_id, identifier=address,
-        username=username.strip() if short else None, username_normalized=short,
+        username=username.strip(), username_normalized=short,
         hashed_password=None, is_active=True,
     )
     db.add(user)

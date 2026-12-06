@@ -21,7 +21,6 @@ import uuid
 
 import structlog
 from redis.asyncio import Redis
-from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
@@ -32,7 +31,7 @@ from app.core.session_revocation import revoke_user_sessions
 from app.models.user import User
 from app.services import mfa_service, records, session_service
 from app.services.auth_service import (
-    find_tenant_user,
+    login_user_stmt,
     resolve_tenant_ref,
 )
 
@@ -73,13 +72,6 @@ async def change_password(
     logger.info("password.change.success", user_id=user_id)
 
 
-def _global_by_identifier(identifier: str):
-    """The global account with this identifier, ignoring case and outer spaces (as login does)."""
-    return select(User).where(
-        User.tenant_id.is_(None), func.lower(User.identifier) == func.lower(identifier.strip()),
-    )
-
-
 async def request_password_reset(
     db: AsyncSession, redis: Redis, *, identifier: str, tenant: str | None = None,
 ) -> str | None:
@@ -92,24 +84,14 @@ async def request_password_reset(
     client -- see docs/PHASE5_BLUMAX_AUTH_CAPABILITY_COMPLETION.md's
     password-management section for why the transport step is explicitly
     out of scope for this phase."""
-    user: User | None
-    if tenant is not None and tenant.strip() and settings.tenant_scoped_identity_enabled:
-        # Tenant-bound (2026-11-28): resolved inside the named tenant only --
-        # a reset for Apollo's ravi can never select Yashoda's ravi. Falls
-        # back to a GLOBAL legacy account with that exact identifier, the
-        # same fallback login applies; a tenant-scoped account is never
-        # reachable through another tenant or through no tenant.
-        resolved = await resolve_tenant_ref(db, tenant)
+    # Recovery starts from the username, like sign-in (the e-mail of an account with an organisation is not a login
+    # name); a code naming another organisation finds nothing.
+    user = (await db.execute(login_user_stmt(identifier))).scalar_one_or_none()
+    if (
+        user is not None and user.tenant_id is not None and tenant is not None and tenant.strip()
+        and settings.tenant_scoped_identity_enabled and await resolve_tenant_ref(db, tenant) != user.tenant_id
+    ):
         user = None
-        if resolved is not None:
-            user = await find_tenant_user(db, tenant_id=resolved, identifier=identifier)
-            if user is None:
-                user = (
-                    await db.execute(_global_by_identifier(identifier))
-                ).scalar_one_or_none()
-    else:
-        user = (await db.execute(_global_by_identifier(identifier))).scalar_one_or_none()
-    # An account that never set a password gets in through its invitation, not through a reset.
     if user is None or not user.is_active or user.hashed_password is None:
         logger.info("password.reset_request.noop", identifier=identifier)
         return None

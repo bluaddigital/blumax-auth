@@ -39,7 +39,8 @@ Service only. Contains migration `011` (adds only; older code runs on the new sc
   change. A name that matched no account is stored as a hash.
 - **Provisioning without Core**, for a service account with `may_provision_tenants` (new,
   `provision_service_account.py create --may-provision-tenants`): `PUT/GET /admin/tenants/{id}`,
-  `POST /admin/tenants/{id}/invitations` (idempotent by `request_id`), `POST .../users/{user_id}/invitation`
+  `POST /admin/tenants/{id}/invitations` (idempotent by `request_id`; needs a username, unique across the platform,
+  and an e-mail, unique inside the organisation), `POST .../users/{user_id}/invitation`
   (new link or administrator reset). The person sets the password with `POST /auth/invitations/accept`. Invitations
   need `TENANT_SCOPED_IDENTITY_MODE=on`. A suspended or closed tenant cannot sign in or refresh.
 - **Outgoing events** are written to `outbox_events`. **Nothing publishes them yet.**
@@ -51,18 +52,28 @@ Service only. Contains migration `011` (adds only; older code runs on the new sc
 
 Service only; the `blumax_auth` package is unchanged. Contains migration `010`.
 
-- **Login names ignore case and outer spaces** for `identifier` too (`username` already did). Global accounts are unique
-  on `lower(identifier)` and `lower(username)`; the identity API stores identifiers in lower case and refuses a name that
-  matches either login name of another account. A clash from Core's user sync is a 409, as other conflicts are.
+- **Usernames are unique across the whole platform**, ignoring case and outer spaces, whatever the organisation: one
+  unique index on the normalised username alone (`username_normalized`, kept by a database trigger so no application
+  version can leave it out of step). The per-organisation index on (organisation, username) is gone. The same e-mail
+  (`identifier`) may belong to accounts of different organisations, not twice in one.
+- **Sign-in and password recovery start from the username**, and the organisation comes from the account, never from
+  the request. The e-mail of an account that has an organisation is not a login name. A hospital code, if still sent,
+  is only a check: it must name the account's own organisation. Older global accounts may still sign in by their
+  e-mail until each has a username (the data move). **On staging 210 of 444 accounts have no username yet.**
+- A new account of an organisation needs a username (3 to 64 of letters, digits, dot, hyphen, underscore). Matching
+  is case-insensitive; a global account may not take a username that exists in any organisation or one that is
+  another global account's identifier. A clash from Core's user sync is a 409, as other conflicts are.
 - **Failed sign-ins are counted per account**, whichever login name was typed, and a successful sign-in clears the count.
 - **Session clean-up** runs in the service every `SESSION_CLEANUP_INTERVAL_SECONDS` (default 300, 0 = off): refresh rows
   expired for more than `REFRESH_ROW_RETENTION_DAYS` (default 7) are **deleted**, and expired replay copies are cleared.
   The first run after deploying removes the existing backlog.
 - The private signing key is parsed once per process, not once per token.
 - The image installs runtime packages only.
-- **Migration `010`** swaps the two case-sensitive unique indexes for case-insensitive ones, makes 9 timestamp columns
-  NOT NULL and adds two indexes. It refuses to run, changing nothing, if global accounts already share a name ignoring
-  case or have spaces around an identifier. Older code runs on the new schema.
+- **Migration `010`** adds the trigger and the platform-wide username index, replaces the global case-sensitive
+  indexes by `lower(identifier)` for global accounts, drops the per-organisation username index, makes 9 timestamp
+  columns NOT NULL and adds two indexes. It refuses to run, changing nothing, if two accounts share a username ignoring
+  case, a username equals a global account's identifier, or a global identifier is used twice or has outer spaces.
+  Older code runs on the new schema; the trigger fills `username_normalized` for it.
 
 ## blumax-auth library 0.6.5: permission catalogue shared between processes (2026-12-03)
 

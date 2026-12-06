@@ -28,6 +28,7 @@ from scripts.provision_service_account import replace_secret
 
 PW = "correct-horse-battery-staple"
 APOLLO = uuid.UUID("11111111-1111-4111-8111-111111111111")
+YASHODA = uuid.UUID("22222222-2222-4222-8222-222222222222")
 
 
 @pytest.fixture
@@ -178,7 +179,8 @@ def test_both_kinds_of_hash_verify(monkeypatch):
 async def test_tenant_account_is_rehashed_at_sign_in_and_a_global_one_is_not(
     client, db_session, test_user: User, make_service_account, mode_on, monkeypatch, no_address_limit,
 ):
-    mine = User(id=uuid.uuid4(), tenant_id=APOLLO, identifier="ravi@example.test", hashed_password=hash_password(PW))
+    mine = User(id=uuid.uuid4(), tenant_id=APOLLO, identifier="ravi@example.test", username="ravi.apollo",
+                hashed_password=hash_password(PW))
     db_session.add(mine)
     await db_session.commit()
     await client.put(
@@ -190,17 +192,17 @@ async def test_tenant_account_is_rehashed_at_sign_in_and_a_global_one_is_not(
     monkeypatch.setattr(settings, "LOGIN_FAILURE_MIN_SECONDS", 0.3)
 
     started = time.monotonic()
-    assert (await _login(client, "ravi@example.test", "not the password", tenant="apollo")).status_code == 401
+    assert (await _login(client, "ravi.apollo", "not the password", tenant="apollo")).status_code == 401
     assert time.monotonic() - started >= 0.3
 
     db_session.add(_member(mine_id))
     await db_session.commit()
-    assert (await _login(client, "ravi@example.test", PW, tenant="apollo")).status_code == 200
+    assert (await _login(client, "ravi.apollo", PW, tenant="apollo")).status_code == 200
     assert (await _login(client)).status_code == 200
     db_session.expire_all()
     assert (await db_session.get(User, mine_id)).hashed_password.startswith("$argon2id$")
     assert (await db_session.get(User, global_id)).hashed_password == global_hash
-    assert (await _login(client, "ravi@example.test", PW, tenant="apollo")).status_code == 200
+    assert (await _login(client, "ravi.apollo", PW, tenant="apollo")).status_code == 200
 
 
 async def _control(client, make_service_account) -> dict:
@@ -317,7 +319,8 @@ async def test_a_disabled_account_cannot_finish(client, db_session, test_user: U
 async def test_hospital_sign_in_asks_too_and_stays_bound(
     client, db_session, make_service_account, mfa_key, mode_on,
 ):
-    mine = User(id=uuid.uuid4(), tenant_id=APOLLO, identifier="ravi@example.test", hashed_password=hash_password(PW))
+    mine = User(id=uuid.uuid4(), tenant_id=APOLLO, identifier="ravi@example.test", username="ravi.apollo",
+                hashed_password=hash_password(PW))
     db_session.add(mine)
     await db_session.commit()
     db_session.add(_member(mine.id))
@@ -326,9 +329,9 @@ async def test_hospital_sign_in_asks_too_and_stays_bound(
         f"/admin/tenants/{APOLLO}", headers=await _control(client, make_service_account),
         json={"code": "apollo", "name": "Apollo", "status": "active", "version": 1},
     )
-    first = await _login(client, "ravi@example.test", PW, tenant="apollo")
+    first = await _login(client, "ravi.apollo", PW, tenant="apollo")
     secret, _ = await _enrol(client, _bearer(first))
-    challenge = await _challenge(client, who="ravi@example.test", tenant="apollo")
+    challenge = await _challenge(client, who="ravi.apollo", tenant="apollo")
     done = await _second(client, challenge, code=_next_code(secret))
     assert done.status_code == 200, done.text
     assert jwt.get_unverified_claims(done.json()["refresh_token"])["btid"] == str(APOLLO)
@@ -386,10 +389,37 @@ async def test_new_recovery_codes_replace_the_old(client, test_user: User, mfa_k
     assert (await _second(client, await _challenge(client), recovery_code=new[0])).status_code == 200
 
 
+async def test_a_second_factor_belongs_to_one_account_not_to_the_person(client, db_session, mfa_key, mode_on):
+    """Ravi has an account at Apollo and another at Yashoda (same e-mail, different usernames). Setting up a second
+    factor on one changes nothing for the other, and nothing ties the two together."""
+    apollo = User(id=uuid.uuid4(), tenant_id=APOLLO, identifier="ravi@example.test", username="ravi.apollo",
+                  hashed_password=hash_password(PW))
+    yashoda = User(id=uuid.uuid4(), tenant_id=YASHODA, identifier="ravi@example.test", username="ravi.yashoda",
+                   hashed_password=hash_password(PW))
+    db_session.add_all([apollo, yashoda])
+    await db_session.commit()
+    first = await _login(client, "ravi.apollo", PW)  # no organisation named: the account carries it
+    assert first.status_code == 200, first.text
+    assert jwt.get_unverified_claims(first.json()["access_token"])["tid"] == str(APOLLO)
+    secret, _ = await _enrol(client, _bearer(first))
+
+    challenge = await _challenge(client, who="ravi.apollo")
+    done = await _second(client, challenge, code=_next_code(secret))
+    assert jwt.get_unverified_claims(done.json()["access_token"])["tid"] == str(APOLLO)
+    other = await _login(client, "ravi.yashoda", PW)  # no challenge: another account, another factor (none)
+    assert other.status_code == 200, other.text
+    assert jwt.get_unverified_claims(other.json()["access_token"])["tid"] == str(YASHODA)
+    assert await _count(db_session, MfaFactor, MfaFactor.user_id == yashoda.id) == 0
+    # A challenge for one account is no use for the other.
+    mixed = await _challenge(client, who="ravi.apollo")
+    assert (await _second(client, mixed, code=_wrong_code(secret))).status_code == 401
+
+
 async def test_lost_device_reset_by_the_right_tenant_only(
     client, db_session, make_service_account, mfa_key, mode_on,
 ):
-    mine = User(id=uuid.uuid4(), tenant_id=APOLLO, identifier="ravi@example.test", hashed_password=hash_password(PW))
+    mine = User(id=uuid.uuid4(), tenant_id=APOLLO, identifier="ravi@example.test", username="ravi.apollo",
+                hashed_password=hash_password(PW))
     db_session.add(mine)
     await db_session.commit()
     mine_id = mine.id
@@ -400,7 +430,7 @@ async def test_lost_device_reset_by_the_right_tenant_only(
         f"/admin/tenants/{APOLLO}", headers=control,
         json={"code": "apollo", "name": "Apollo", "status": "active", "version": 1},
     )
-    first = await _login(client, "ravi@example.test", PW, tenant="apollo")
+    first = await _login(client, "ravi.apollo", PW, tenant="apollo")
     await _enrol(client, _bearer(first))
 
     other = uuid.uuid4()
@@ -417,7 +447,7 @@ async def test_lost_device_reset_by_the_right_tenant_only(
     assert done.status_code == 204, done.text
     assert await _count(db_session, AuthSession, AuthSession.user_id == mine_id, AuthSession.ended_at.is_(None)) == 0
     assert (await client.get("/auth/me", headers=_bearer(first))).status_code == 401
-    assert (await _login(client, "ravi@example.test", PW, tenant="apollo")).status_code == 200
+    assert (await _login(client, "ravi.apollo", PW, tenant="apollo")).status_code == 200
 
 
 async def test_identity_administrator_can_reset(client, test_user: User, make_service_account, mfa_key):
