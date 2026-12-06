@@ -69,7 +69,7 @@ async def sync_user_from_core(
         await db.rollback()
         # Only a clash of login names is the relay's terminal 409; anything else (e.g. two deliveries of the same
         # new user racing) stays an error the relay retries.
-        if "_global_ci" not in str(exc.orig):
+        if not any(name in str(exc.orig) for name in ("uq_users_identifier_global_ci", "uq_users_username_normalized")):
             raise
         raise UserSyncConflictError("identifier or username already belongs to a different user_id") from exc
 
