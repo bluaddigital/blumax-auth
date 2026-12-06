@@ -251,7 +251,9 @@ async def create_identity_with_id(
 
 async def get_identity(db: AsyncSession, user_id: uuid.UUID) -> User:
     user = await db.get(User, user_id)
-    if user is None:
+    if user is None or user.is_platform_admin:
+        # A platform administrator is managed by the operator only: this API (a service credential) can neither read
+        # it nor set its password, state or second factor, which would be a way into the platform scope.
         raise IdentityNotFoundError(str(user_id))
     return user
 

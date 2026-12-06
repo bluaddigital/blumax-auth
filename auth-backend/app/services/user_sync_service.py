@@ -86,6 +86,11 @@ async def _apply_core_user(
 ) -> None:
     existing = await db.get(User, user_id)
 
+    if existing is not None and existing.is_platform_admin:
+        # A platform administrator is owned by Auth alone (created by the operator script); a copy from Core must
+        # never change its password, name or state.
+        raise UserSyncConflictError("user_id belongs to a platform administrator; Core sync may not modify it")
+
     if existing is not None and existing.tenant_id is not None:
         # Core's push only ever mirrors GLOBAL (legacy) accounts. A
         # tenant-scoped account (2026-11-28) is owned by its tenant's

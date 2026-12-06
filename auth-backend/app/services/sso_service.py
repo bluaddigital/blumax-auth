@@ -109,6 +109,10 @@ async def consume_code_public(
     if user is None or not user.is_active:
         raise SsoError("Invalid or expired code")
 
+    if await mfa_service.second_factor_required(db, user):
+        # This path starts a refreshable session without proof of a second factor.
+        raise SsoError("Invalid or expired code")
+
     pair = await auth_service.issue_session(db, user=user, claims=None, amr=["sso"], event_type="sign_in_sso")
     logger.info("sso.consume.success", destination_app=payload.destination_app)
     return pair

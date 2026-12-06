@@ -743,6 +743,17 @@ async def refresh(
         logger.info("refresh.failed", reason="session_revoked", user_id=str(row.user_id), jti=str(token_id))
         raise AuthenticationError("Session has been revoked")
 
+    if await mfa_service.second_factor_required(db, user):
+        # A requirement set after this sign-in is honoured at the next refresh: a session that did not use a second
+        # factor ends here, and the person signs in again (the sign-in page then makes them set one up).
+        session_amr = set()
+        if row.session_id is not None:
+            held = await db.get(AuthSession, row.session_id)
+            session_amr = set(held.amr) if held is not None else set()
+        if not {"otp", "rc"} & session_amr:
+            logger.info("refresh.failed", reason="second_factor_required", jti=str(token_id))
+            raise AuthenticationError("A second factor is required: sign in again")
+
     session = None
     if row.session_id is not None:
         session = await db.get(AuthSession, row.session_id, populate_existing=True)

@@ -21,6 +21,11 @@ client is set up.
   account. An owner cannot remove a required factor (an administrator's reset can; they set one up again at next sign-in).
 - **Server-side (confidential) clients:** `--confidential` registers a client with a secret (hash kept, shown once) that
   the portal's own server presents at `/oauth/token`, so tokens need not live in the browser; `rotate-secret`.
+- **Found and closed during the staging review (6 December):** (1) Core's user sync could rewrite a platform
+  administrator's password and name; it is now refused. (2) The identity-administration API could read, disable, set
+  the password of, or reset the second factor of a platform administrator; it now answers 404 for one. (3) A session
+  that did not use a second factor kept refreshing after one became required; refresh now ends it and the person signs
+  in again. (4) The browser-direct SSO redeem started a refreshable session for such an account; it is now refused.
 - Not in this release: passkeys, a rollout schedule for other staff, back-channel logout delivery, single sign-on cookie.
 
 ## auth-backend: OpenID Connect sign-in for the products (unreleased)
