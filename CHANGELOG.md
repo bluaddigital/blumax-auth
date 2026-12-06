@@ -15,7 +15,8 @@ Service only. Contains migration `011` (adds only; older code runs on the new sc
   change. A name that matched no account is stored as a hash.
 - **Provisioning without Core**, for a service account with `may_provision_tenants` (new,
   `provision_service_account.py create --may-provision-tenants`): `PUT/GET /admin/tenants/{id}`,
-  `POST /admin/tenants/{id}/invitations` (idempotent by `request_id`), `POST .../users/{user_id}/invitation`
+  `POST /admin/tenants/{id}/invitations` (idempotent by `request_id`; needs a username, unique across the platform,
+  and an e-mail, unique inside the organisation), `POST .../users/{user_id}/invitation`
   (new link or administrator reset). The person sets the password with `POST /auth/invitations/accept`. Invitations
   need `TENANT_SCOPED_IDENTITY_MODE=on`. A suspended or closed tenant cannot sign in or refresh.
 - **Outgoing events** are written to `outbox_events`. **Nothing publishes them yet.**
