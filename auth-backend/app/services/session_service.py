@@ -24,7 +24,7 @@ def absolute_end(auth_time: datetime) -> datetime:
 
 async def start(
     db: AsyncSession, *, user_id: uuid.UUID, amr: list[str], auth_time: datetime | None = None,
-    ip_address: str | None = None, user_agent: str | None = None,
+    ip_address: str | None = None, user_agent: str | None = None, client_id: str | None = None,
 ) -> AuthSession:
     auth_time = auth_time or datetime.now(UTC)
     caller = current_caller()
@@ -32,7 +32,7 @@ async def start(
         id=uuid.uuid4(), user_id=user_id, auth_time=auth_time, amr=amr,
         ip_address=(ip_address or caller.ip_address or "")[:64] or None,
         user_agent=(user_agent or caller.user_agent or "")[:500] or None,
-        absolute_expires_at=absolute_end(auth_time),
+        absolute_expires_at=absolute_end(auth_time), client_id=client_id,
     )
     db.add(session)
     await db.flush()

@@ -1,5 +1,6 @@
 from app.models.invitation import Invitation
 from app.models.mfa import MfaFactor, RecoveryCode
+from app.models.oauth_client import OAuthClient
 from app.models.outbox import OutboxEvent, ProcessedEvent
 from app.models.refresh_token import RefreshToken
 from app.models.security_event import SecurityEvent
@@ -14,6 +15,7 @@ __all__ = [
     "AuthSession",
     "Invitation",
     "MfaFactor",
+    "OAuthClient",
     "OutboxEvent",
     "ProcessedEvent",
     "RecoveryCode",

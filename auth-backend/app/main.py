@@ -18,6 +18,7 @@ from app.api.grant_routes import grant_router
 from app.api.identity_routes import identity_router
 from app.api.internal_routes import internal_router
 from app.api.mfa_routes import mfa_router
+from app.api.oauth_routes import oauth_router
 from app.api.password_routes import password_router
 from app.api.provisioning_routes import invitation_router, provisioning_router
 from app.api.routes import health_router, jwks_router, router
@@ -112,6 +113,7 @@ def create_app() -> FastAPI:
     app.include_router(mfa_router)
     app.include_router(provisioning_router)
     app.include_router(invitation_router)
+    app.include_router(oauth_router)
     app.add_middleware(CallerContextMiddleware)
     return app
 
