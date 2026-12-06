@@ -94,7 +94,7 @@ def _txn_key(txn_id: str) -> str:
 
 async def begin(
     db: AsyncSession, redis: Redis, *, client_id: str, redirect_uri: str, response_type: str, scope: str,
-    state: str | None, nonce: str | None, code_challenge: str, code_challenge_method: str,
+    state: str | None, nonce: str | None, code_challenge: str, code_challenge_method: str, prompt: str | None = None,
 ) -> tuple[Transaction, OAuthClient]:
     client = await get_client(db, client_id)
     if client is None:
@@ -110,6 +110,10 @@ async def begin(
         raise OidcError("invalid_request", "PKCE with code_challenge_method=S256 is required")
     if (state is not None and len(state) > _STATE_MAX) or (nonce is not None and len(nonce) > _NONCE_MAX):
         raise OidcError("invalid_request", "state or nonce is too long")
+    if prompt is not None and "none" in prompt.split():
+        # No page may be shown. This service keeps no sign-in session of its own between requests yet (no single
+        # sign-on cookie), so there is never one to continue: the product is told to ask the person (OIDC Core 3.1.2.6).
+        raise OidcError("login_required", "sign in is needed")
     txn = Transaction(
         id=secrets.token_urlsafe(32), client_id=client.client_id, redirect_uri=redirect_uri, state=state,
         nonce=nonce, code_challenge=code_challenge, browser=secrets.token_urlsafe(32),

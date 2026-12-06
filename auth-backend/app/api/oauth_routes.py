@@ -109,6 +109,7 @@ async def authorize(
     response_type: str = Query("", max_length=32), scope: str = Query("", max_length=200),
     state: str | None = Query(None), nonce: str | None = Query(None),
     code_challenge: str = Query("", max_length=128), code_challenge_method: str = Query("", max_length=16),
+    prompt: str | None = Query(None, max_length=32),
     db: AsyncSession = Depends(get_db), redis: Redis = Depends(get_redis),
 ) -> Response:
     if not await _throttle(redis, request, "oauth-authorize"):
@@ -117,6 +118,7 @@ async def authorize(
         txn, client = await oidc_service.begin(
             db, redis, client_id=client_id, redirect_uri=redirect_uri, response_type=response_type, scope=scope,
             state=state, nonce=nonce, code_challenge=code_challenge, code_challenge_method=code_challenge_method,
+            prompt=prompt,
         )
     except oidc_service.UnsafeRequest:
         # Nothing is sent to an address that is not registered.

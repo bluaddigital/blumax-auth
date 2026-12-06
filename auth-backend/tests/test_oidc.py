@@ -454,3 +454,19 @@ async def test_a_registered_products_browser_may_use_the_public_oidc_endpoints_a
     oidc_cors.clear_cache()
     gone = await client.get("/.well-known/jwks.json", headers={"Origin": product_origin})
     assert "access-control-allow-origin" not in gone.headers
+
+
+async def test_prompt_none_never_shows_a_page_and_asks_the_product_to_sign_in_itself(client, product):
+    """The Doctor Portal asks with prompt=none on every page it opens without a session; it must be answered by a
+    redirect carrying login_required, not by the sign-in page (and an unregistered address still gets no redirect)."""
+    _, challenge = _pkce()
+    r = await _authorize(client, challenge, prompt="none")
+    assert r.status_code == 303
+    query = parse_qs(urlsplit(r.headers["location"]).query)
+    assert r.headers["location"].startswith(REDIRECT + "?")
+    assert query["error"] == ["login_required"] and query["state"] == ["st-123"] and query["iss"] == [settings.JWT_ISSUER]
+    assert "code" not in query and "oidc_browser" not in r.headers.get("set-cookie", "")
+    bad = await _authorize(client, challenge, prompt="none", redirect_uri="https://evil.example.test/cb")
+    assert bad.status_code == 400 and "location" not in bad.headers
+    shown = await _authorize(client, challenge, prompt="login")
+    assert shown.status_code == 200 and "name=txn" in shown.text
