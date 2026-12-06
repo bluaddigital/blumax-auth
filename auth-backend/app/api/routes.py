@@ -152,7 +152,10 @@ async def me_route(
 
 
 @jwks_router.get("/.well-known/jwks.json")
-async def jwks() -> dict:
+async def jwks(response: Response) -> dict:
+    # Five minutes: short enough that a new signing key reaches verifiers quickly (they also refetch on an unknown kid),
+    # long enough that products do not ask on every request. Found missing by the staging validation, 6 Dec.
+    response.headers["Cache-Control"] = "public, max-age=300"
     return signing_keys().jwks()
 
 

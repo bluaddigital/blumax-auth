@@ -396,3 +396,9 @@ async def test_a_second_factor_answer_needs_the_same_browser(client, product, te
     r = await _post(client, "/oauth/authorize/second-factor", "another-browser", txn=txn, challenge=chal,
                     code=pyotp.TOTP(secret).at(int(time.time()) + 30))
     assert r.status_code == 400 and "location" not in r.headers
+
+
+async def test_the_published_signing_keys_can_be_cached_for_a_short_time(client):
+    r = await client.get("/.well-known/jwks.json")
+    assert r.status_code == 200 and r.json()["keys"]
+    assert r.headers["cache-control"] == "public, max-age=300"
