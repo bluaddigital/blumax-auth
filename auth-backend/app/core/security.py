@@ -16,6 +16,8 @@ import uuid
 from datetime import UTC, datetime, timedelta
 from typing import Any, Literal
 
+from argon2 import PasswordHasher
+from argon2.exceptions import InvalidHashError, VerificationError
 from jose import JWTError, jwt
 from passlib.context import CryptContext
 
@@ -31,12 +33,31 @@ _pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
 _DUMMY_HASH = _pwd_context.hash("not-a-real-password-just-for-constant-time-padding")
 
 
+# OWASP's Argon2id baseline: 19 MiB, 2 passes, 1 lane.
+_argon2 = PasswordHasher(time_cost=2, memory_cost=19456, parallelism=1)
+_ARGON2_DUMMY = _argon2.hash("not-a-real-password-just-for-constant-time-padding")
+
+
 def hash_password(raw: str) -> str:
+    if settings.PASSWORD_HASH_SCHEME == "argon2id":
+        return _argon2.hash(raw)
     return _pwd_context.hash(raw)
 
 
 def verify_password(raw: str, hashed: str) -> bool:
+    if hashed.startswith("$argon2"):
+        try:
+            return _argon2.verify(hashed, raw)
+        except (VerificationError, InvalidHashError):
+            return False
     return _pwd_context.verify(raw, hashed)
+
+
+def needs_rehash(hashed: str) -> bool:
+    """Whether a password that just verified should be stored again under the current scheme. Never back to bcrypt."""
+    if settings.PASSWORD_HASH_SCHEME != "argon2id":
+        return False
+    return not hashed.startswith("$argon2") or _argon2.check_needs_rehash(hashed)
 
 
 def verify_password_constant_time(raw: str, hashed: str | None) -> bool:
@@ -52,7 +73,8 @@ def verify_password_constant_time(raw: str, hashed: str | None) -> bool:
     never reports a match against the dummy hash as success.
     """
     is_real_user = hashed is not None
-    result = _pwd_context.verify(raw, hashed if is_real_user else _DUMMY_HASH)
+    dummy = _ARGON2_DUMMY if settings.PASSWORD_HASH_SCHEME == "argon2id" else _DUMMY_HASH
+    result = verify_password(raw, hashed if is_real_user else dummy)
     return result if is_real_user else False
 
 
@@ -102,7 +124,11 @@ class TokenClaims:
         tenant_id: str | None = None, tenant_slug: str | None = None,
         role: str | None = None, archetype: str | None = None,
         facility_ids: list[str] | None = None,
+        session_id: str | None = None, auth_time: int | None = None, amr: list[str] | None = None,
     ) -> None:
+        self.session_id = session_id
+        self.auth_time = auth_time
+        self.amr = amr
         self.sub = sub
         self.type = token_type
         self.jti = jti
@@ -124,6 +150,12 @@ class TokenClaims:
             "iat": self.iat,
             "exp": self.exp,
         }
+        if self.session_id is not None:
+            # sid: the sign-in this token belongs to (blumax_auth already honours session_revoked_sid:{sid}).
+            # auth_time and amr: when and how the person proved who they are (OpenID Connect, RFC 8176).
+            out["sid"] = self.session_id
+            out["auth_time"] = self.auth_time
+            out["amr"] = self.amr
         if self.tenant_id is not None:
             out["tid"] = self.tenant_id
             out["tsl"] = self.tenant_slug
@@ -197,6 +229,8 @@ def create_access_token(
     tenant_id: uuid.UUID | None = None, tenant_slug: str | None = None,
     role: str | None = None, archetype: str | None = None,
     facility_ids: list[uuid.UUID] | None = None,
+    session_id: uuid.UUID | None = None, auth_time: datetime | None = None, amr: list[str] | None = None,
+    audience: str | None = None, thin: bool = False,
 ) -> tuple[str, str]:
     """Returns (token, jti). Tenant/role/facility claims are embedded only
     when `tenant_id` is given -- see TokenClaims' own docstring."""
@@ -208,12 +242,19 @@ def create_access_token(
         tenant_id=str(tenant_id) if tenant_id is not None else None,
         tenant_slug=tenant_slug, role=role, archetype=archetype,
         facility_ids=[str(f) for f in facility_ids] if facility_ids is not None else None,
+        session_id=str(session_id) if session_id is not None else None,
+        auth_time=int(auth_time.timestamp()) if auth_time is not None else None,
+        amr=list(amr) if amr is not None else None,
     )
+    body = claims.to_dict()
+    if audience is not None:
+        body["aud"] = [settings.JWT_AUDIENCE, audience]  # the product's own audience next to the platform-wide one
+    if thin:
+        # Product sign-in (OpenID): who, which organisation, which sign-in. Roles and facilities stay with the products.
+        for key in ("tsl", "rol", "arc", "fac"):
+            body.pop(key, None)
     keys = signing_keys()
-    token = jwt.encode(
-        claims.to_dict(), keys.private_pem(), algorithm=ALGORITHM,
-        headers={"kid": keys.kid},
-    )
+    token = jwt.encode(body, keys.signing_key, algorithm=ALGORITHM, headers={"kid": keys.kid})
     return token, jti
 
 
@@ -237,7 +278,7 @@ def create_refresh_token(
         payload["btid"] = str(bound_tenant_id)
     keys = signing_keys()
     return jwt.encode(
-        payload, keys.private_pem(), algorithm=ALGORITHM,
+        payload, keys.signing_key, algorithm=ALGORITHM,
         headers={"kid": keys.kid},
     )
 
@@ -255,7 +296,7 @@ def create_service_token(*, service_account_id: uuid.UUID, name: str) -> tuple[s
     )
     keys = signing_keys()
     token = jwt.encode(
-        claims.to_dict(), keys.private_pem(), algorithm=ALGORITHM,
+        claims.to_dict(), keys.signing_key, algorithm=ALGORITHM,
         headers={"kid": keys.kid},
     )
     return token, jti
@@ -285,7 +326,7 @@ def create_scoped_service_token(
     claims["tid"] = str(tenant_id)
     claims["scope"] = " ".join(sorted(set(actions)))
     keys = signing_keys()
-    token = jwt.encode(claims, keys.private_pem(), algorithm=ALGORITHM, headers={"kid": keys.kid})
+    token = jwt.encode(claims, keys.signing_key, algorithm=ALGORITHM, headers={"kid": keys.kid})
     return token, jti
 
 

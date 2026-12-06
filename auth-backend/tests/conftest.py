@@ -87,6 +87,7 @@ async def _make_service_account(db_session: AsyncSession, **overrides) -> tuple[
         allowed_mint_destinations=overrides.pop("allowed_mint_destinations", None),
         may_manage_identities=overrides.pop("may_manage_identities", False),
         may_manage_grants=overrides.pop("may_manage_grants", False),
+        may_provision_tenants=overrides.pop("may_provision_tenants", False),
     )
     db_session.add(account)
     await db_session.commit()

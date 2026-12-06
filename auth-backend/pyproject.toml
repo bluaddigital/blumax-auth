@@ -23,6 +23,8 @@ dependencies = [
     "bcrypt<4.1",
     "redis>=5.0",
     "structlog>=24.1",
+    "argon2-cffi>=23.1",
+    "pyotp>=2.9",
 ]
 
 [project.optional-dependencies]

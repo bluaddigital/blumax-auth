@@ -17,6 +17,7 @@ reinvented.
 from __future__ import annotations
 
 import json
+from typing import Literal
 
 from pydantic import field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -78,6 +79,22 @@ class Settings(BaseSettings):
     # A refresh token presented again within this many seconds of its own rotation gets the SAME new token pair back
     # (two tabs or two requests racing one session). After it, reuse follows the reuse-detection rules. 0 = off.
     REFRESH_REPLAY_GRACE_SECONDS: int = 30
+    # Session clean-up (app/services/session_cleanup.py): how often it runs (0 = off) and how long an expired
+    # refresh row is kept before it is deleted.
+    SESSION_CLEANUP_INTERVAL_SECONDS: int = 300
+    REFRESH_ROW_RETENTION_DAYS: int = 7
+    # A session ends this long after sign-in however often it is refreshed.
+    SESSION_ABSOLUTE_MAX_DAYS: int = 90
+    # Finished sessions (they hold addresses) and finished invitations are deleted after this long.
+    SESSION_RECORD_RETENTION_DAYS: int = 90
+    # Outgoing events (sessions ended, accounts changed): the Redis stream they are sent to. Empty = not sent yet;
+    # they wait in the database. Published rows are deleted after OUTBOX_RETENTION_DAYS.
+    EVENT_STREAM_NAME: str = ""
+    EVENT_PUBLISH_INTERVAL_SECONDS: float = 2.0
+    EVENT_STREAM_MAXLEN: int = 100_000
+    OUTBOX_RETENTION_DAYS: int = 30
+    # How long an invitation or an administrator's reset link works.
+    INVITATION_TTL_HOURS: int = 72
 
     # --- Rate limiting (login) ----------------------------------------------
     LOGIN_RATE_LIMIT_MAX_ATTEMPTS: int = 10
@@ -152,6 +169,28 @@ class Settings(BaseSettings):
     # if it leaks before use.
     PASSWORD_RESET_TTL_SECONDS: int = 15 * 60
     PASSWORD_MIN_LENGTH: int = 8
+    # New passwords of tenant accounts (and of older global ones once PASSWORD_STRICT_FOR_GLOBAL is on) need this
+    # many characters unless the account has a second factor; see app/core/password_rules.py.
+    PASSWORD_MIN_LENGTH_WITHOUT_SECOND_FACTOR: int = 15
+    PASSWORD_MAX_LENGTH: int = 128
+    PASSWORD_STRICT_FOR_GLOBAL: bool = False
+    PASSWORD_BLOCKLIST_FILE: str = ""
+    # How new password hashes are made. Both kinds are always verified. Switch to argon2id only once no release
+    # that cannot read it will be rolled back to. Tenant accounts are then re-hashed when they next sign in; accounts
+    # copied from Core keep Core's hash.
+    PASSWORD_HASH_SCHEME: Literal["bcrypt", "argon2id"] = "bcrypt"
+    # While two kinds of hash exist, a refused sign-in answers no faster than this, so its speed says nothing about
+    # which kind (or whether) an account exists. Applies when the scheme is argon2id.
+    LOGIN_FAILURE_MIN_SECONDS: float = 0.5
+    # Second factor: file with the encryption key(s) for authenticator-app secrets. Empty = nobody can set one up.
+    MFA_SECRET_KEY_FILE: str = ""
+    MFA_CHALLENGE_TTL_SECONDS: int = 300
+    # OpenID Connect sign-in for the products (the page a browser sits on, the code it returns, the id_token's life).
+    OIDC_TRANSACTION_TTL_SECONDS: int = 600
+    OIDC_CODE_TTL_SECONDS: int = 60
+    OIDC_ID_TOKEN_TTL_SECONDS: int = 300
+    MFA_CHALLENGE_MAX_ATTEMPTS: int = 5
+    TOTP_ISSUER_NAME: str = "BluMax"
     # An administrator's deactivation and password reset (/admin/identities) end the user's access tokens through the Redis
     # marker, but leave their refresh rows alive: an unused one works again once the marker has expired (or once the account is
     # re-activated). True revokes the rows in the same transaction, as a user's own password change already does.
@@ -218,7 +257,7 @@ class Settings(BaseSettings):
         return value
 
     @model_validator(mode="after")
-    def _no_dev_service_keys_in_production(self) -> "Settings":
+    def _no_dev_service_keys_in_production(self) -> Settings:
         """Production refuses to start with a missing, short or development value for the keys Core uses to push users
         and to mint tokens (identity audit 28 Nov: staging ran with these defaults). The values are never echoed."""
         if str(self.ENVIRONMENT).strip().lower() != "production":

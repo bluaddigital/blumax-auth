@@ -21,18 +21,18 @@ import uuid
 
 import structlog
 from redis.asyncio import Redis
-from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
-from app.core.password_reset import consume_reset_code, mint_reset_code
+from app.core.password_reset import consume_reset_code, mint_reset_code, peek_reset_code
+from app.core.password_rules import PasswordRejected
 from app.core.security import hash_password_async, verify_password_constant_time_async
 from app.core.session_revocation import revoke_user_sessions
 from app.models.user import User
+from app.services import mfa_service, records, session_service
 from app.services.auth_service import (
-    find_tenant_user,
+    login_user_stmt,
     resolve_tenant_ref,
-    revoke_all_refresh_tokens_stmt,
 )
 
 logger = structlog.get_logger(__name__)
@@ -40,6 +40,13 @@ logger = structlog.get_logger(__name__)
 
 class PasswordError(Exception):
     pass
+
+
+async def _require_acceptable(db: AsyncSession, user: User, password: str) -> None:
+    try:
+        await mfa_service.require_acceptable_password(db, user, password)
+    except PasswordRejected as exc:
+        raise PasswordError(str(exc)) from exc
 
 
 async def change_password(
@@ -51,13 +58,15 @@ async def change_password(
 
     if not await verify_password_constant_time_async(current_password, user.hashed_password):
         logger.info("password.change.failed", user_id=user_id, reason="wrong_current_password")
+        records.record(db, "password_change", "failure", user=user, reason="wrong_current_password")
+        await db.commit()
         raise PasswordError("Invalid credentials")
 
-    if len(new_password) < settings.PASSWORD_MIN_LENGTH:
-        raise PasswordError(f"password must be at least {settings.PASSWORD_MIN_LENGTH} characters")
+    await _require_acceptable(db, user, new_password)
 
     user.hashed_password = await hash_password_async(new_password)
-    await db.execute(revoke_all_refresh_tokens_stmt(user.id))
+    await session_service.end_all(db, user.id, "password_changed")
+    records.record(db, "password_changed", user=user)
     await db.commit()
     await revoke_user_sessions(redis, user_id)
     logger.info("password.change.success", user_id=user_id)
@@ -75,29 +84,21 @@ async def request_password_reset(
     client -- see docs/PHASE5_BLUMAX_AUTH_CAPABILITY_COMPLETION.md's
     password-management section for why the transport step is explicitly
     out of scope for this phase."""
-    user: User | None
-    if tenant is not None and tenant.strip() and settings.tenant_scoped_identity_enabled:
-        # Tenant-bound (2026-11-28): resolved inside the named tenant only --
-        # a reset for Apollo's ravi can never select Yashoda's ravi. Falls
-        # back to a GLOBAL legacy account with that exact identifier, the
-        # same fallback login applies; a tenant-scoped account is never
-        # reachable through another tenant or through no tenant.
-        resolved = await resolve_tenant_ref(db, tenant)
+    # Recovery starts from the username, like sign-in (the e-mail of an account with an organisation is not a login
+    # name); a code naming another organisation finds nothing.
+    user = (await db.execute(login_user_stmt(identifier))).scalar_one_or_none()
+    if (
+        user is not None and user.tenant_id is not None and tenant is not None and tenant.strip()
+        and settings.tenant_scoped_identity_enabled and await resolve_tenant_ref(db, tenant) != user.tenant_id
+    ):
         user = None
-        if resolved is not None:
-            user = await find_tenant_user(db, tenant_id=resolved, identifier=identifier)
-            if user is None:
-                user = (
-                    await db.execute(select(User).where(User.identifier == identifier, User.tenant_id.is_(None)))
-                ).scalar_one_or_none()
-    else:
-        result = await db.execute(select(User).where(User.identifier == identifier, User.tenant_id.is_(None)))
-        user = result.scalar_one_or_none()
-    if user is None or not user.is_active:
+    if user is None or not user.is_active or user.hashed_password is None:
         logger.info("password.reset_request.noop", identifier=identifier)
         return None
 
     code = await mint_reset_code(redis, user_id=str(user.id))
+    records.record(db, "password_reset_requested", user=user, actor_type="anonymous")
+    await db.commit()
     logger.info("password.reset_request.issued", user_id=str(user.id))
     return code
 
@@ -105,19 +106,17 @@ async def request_password_reset(
 async def confirm_password_reset(
     db: AsyncSession, redis: Redis, *, reset_code: str, new_password: str,
 ) -> None:
-    if len(new_password) < settings.PASSWORD_MIN_LENGTH:
-        raise PasswordError(f"password must be at least {settings.PASSWORD_MIN_LENGTH} characters")
-
-    user_id = await consume_reset_code(redis, reset_code)
-    if user_id is None:
-        raise PasswordError("Invalid or expired reset code")
-
-    user = await db.get(User, uuid.UUID(user_id))
+    user_id = await peek_reset_code(redis, reset_code)
+    user = await db.get(User, uuid.UUID(user_id)) if user_id is not None else None
     if user is None or not user.is_active:
+        raise PasswordError("Invalid or expired reset code")
+    await _require_acceptable(db, user, new_password)
+    if await consume_reset_code(redis, reset_code) != user_id:  # used by another request meanwhile
         raise PasswordError("Invalid or expired reset code")
 
     user.hashed_password = await hash_password_async(new_password)
-    await db.execute(revoke_all_refresh_tokens_stmt(user.id))
+    await session_service.end_all(db, user.id, "password_changed")
+    records.record(db, "password_reset_completed", user=user)
     await db.commit()
     await revoke_user_sessions(redis, user_id)
     logger.info("password.reset_confirm.success", user_id=user_id)
