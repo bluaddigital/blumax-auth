@@ -78,6 +78,16 @@ class Settings(BaseSettings):
     # A refresh token presented again within this many seconds of its own rotation gets the SAME new token pair back
     # (two tabs or two requests racing one session). After it, reuse follows the reuse-detection rules. 0 = off.
     REFRESH_REPLAY_GRACE_SECONDS: int = 30
+    # Session clean-up (app/services/session_cleanup.py): how often it runs (0 = off) and how long an expired
+    # refresh row is kept before it is deleted.
+    SESSION_CLEANUP_INTERVAL_SECONDS: int = 300
+    REFRESH_ROW_RETENTION_DAYS: int = 7
+    # A session ends this long after sign-in however often it is refreshed.
+    SESSION_ABSOLUTE_MAX_DAYS: int = 90
+    # Finished sessions (they hold addresses) and finished invitations are deleted after this long.
+    SESSION_RECORD_RETENTION_DAYS: int = 90
+    # How long an invitation or an administrator's reset link works.
+    INVITATION_TTL_HOURS: int = 72
 
     # --- Rate limiting (login) ----------------------------------------------
     LOGIN_RATE_LIMIT_MAX_ATTEMPTS: int = 10
