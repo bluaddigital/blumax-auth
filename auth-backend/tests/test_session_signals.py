@@ -154,3 +154,68 @@ async def test_only_sent_events_are_cleaned_up(db_session):
     await session_cleanup.cleanup_sessions(db_session, retention_days=7)
     left = (await db_session.execute(select(OutboxEvent.aggregate_version))).scalars().all()
     assert left == [3]
+
+
+# ---------------- sessions and sign-out belong to one account
+
+APOLLO = uuid.UUID("11111111-1111-4111-8111-111111111111")
+YASHODA = uuid.UUID("22222222-2222-4222-8222-222222222222")
+
+
+async def _two_accounts_of_one_person(db_session, monkeypatch):
+    """Ravi at Apollo and Ravi at Yashoda: same e-mail, different usernames, nothing linking them."""
+    from app.core.security import hash_password
+
+    monkeypatch.setattr(settings, "TENANT_SCOPED_IDENTITY_MODE", "on")
+    db_session.add_all([
+        User(id=uuid.uuid4(), tenant_id=tenant, identifier="ravi@example.test", username=name,
+             hashed_password=hash_password(PW))
+        for tenant, name in ((APOLLO, "ravi.apollo"), (YASHODA, "ravi.yashoda"))
+    ])
+    await db_session.commit()
+
+
+async def _login_as(client, name):
+    r = await client.post("/auth/login", json={"identifier": name, "password": PW})
+    assert r.status_code == 200, r.text
+    return r.json()
+
+
+async def test_the_token_names_the_account_its_organisation_and_its_session(
+    client, db_session, monkeypatch, _fresh_redis_per_test,
+):
+    await _two_accounts_of_one_person(db_session, monkeypatch)
+    pair = await _login_as(client, "ravi.yashoda")
+    claims = _claims(pair)
+    session = (await db_session.execute(select(AuthSession))).scalar_one()
+    user = await db_session.get(User, session.user_id)
+    assert (claims["sub"], claims["tid"], claims["sid"]) == (str(user.id), str(YASHODA), str(session.id))
+    assert user.username == "ravi.yashoda"
+
+
+async def test_signing_out_one_account_leaves_the_persons_other_account_alone(
+    client, db_session, monkeypatch, _fresh_redis_per_test,
+):
+    await _two_accounts_of_one_person(db_session, monkeypatch)
+    apollo, yashoda = await _login_as(client, "ravi.apollo"), await _login_as(client, "ravi.yashoda")
+    r = await client.post("/auth/logout", json={"refresh_token": apollo["refresh_token"]})
+    assert r.status_code in (200, 204)
+    assert await _me(client, apollo) == 401 and await _me(client, yashoda) == 200
+    assert not await _library_says_revoked(_fresh_redis_per_test, yashoda)
+    # Everywhere, too: one account's devices only.
+    again = await _login_as(client, "ravi.apollo")
+    r = await client.post("/auth/logout", json={"refresh_token": again["refresh_token"], "all_devices": True})
+    assert r.status_code in (200, 204)
+    assert await _me(client, again) == 401 and await _me(client, yashoda) == 200
+    assert (await client.post("/auth/refresh", json={"refresh_token": yashoda["refresh_token"]})).status_code == 200
+
+
+async def test_an_account_cannot_end_another_accounts_session(client, db_session, monkeypatch):
+    await _two_accounts_of_one_person(db_session, monkeypatch)
+    apollo, yashoda = await _login_as(client, "ravi.apollo"), await _login_as(client, "ravi.yashoda")
+    theirs = _claims(apollo)["sid"]
+    r = await client.delete(f"/auth/sessions/{theirs}", headers={"Authorization": f"Bearer {yashoda['access_token']}"})
+    assert r.status_code == 404  # answers as for a session that does not exist
+    assert await _me(client, apollo) == 200
+    mine = await client.get("/auth/sessions", headers={"Authorization": f"Bearer {yashoda['access_token']}"})
+    assert [s["id"] for s in mine.json()] == [_claims(yashoda)["sid"]]
