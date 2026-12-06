@@ -1,16 +1,28 @@
 from __future__ import annotations
 
+import asyncio
+import time
+
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from redis.asyncio import Redis
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import get_db, get_redis
+from app.core.config import settings
 from app.core.database import check_db_connection
 from app.core.keys import signing_keys
+from app.core.mfa_keys import SecondFactorUnavailable
 from app.core.rate_limit import RateLimitExceeded, check_rate_limit
 from app.core.security import InvalidToken
-from app.schemas.auth import LoginRequest, LogoutRequest, MeResponse, RefreshRequest, TokenResponse
+from app.schemas.auth import (
+    LoginRequest,
+    LogoutRequest,
+    MeResponse,
+    RefreshRequest,
+    SecondFactorRequest,
+    TokenResponse,
+)
 from app.services import auth_service
 
 router = APIRouter(prefix="/auth", tags=["auth"])
@@ -30,6 +42,7 @@ async def login_route(
     except RateLimitExceeded as exc:
         raise HTTPException(status.HTTP_429_TOO_MANY_REQUESTS, "Too many login attempts") from exc
 
+    started = time.monotonic()
     try:
         access_token, refresh_token = await auth_service.login(
             db, identifier=body.identifier, password=body.password, tenant_id=body.tenant_id,
@@ -46,9 +59,42 @@ async def login_route(
             status.HTTP_409_CONFLICT,
             {"error_code": "TENANT_SELECTION_REQUIRED", "tenant_ids": [str(t) for t in exc.tenant_ids]},
         ) from exc
+    except auth_service.SecondFactorRequired as exc:
+        raise HTTPException(
+            status.HTTP_403_FORBIDDEN, {"error_code": "SECOND_FACTOR_REQUIRED", "challenge": exc.challenge},
+        ) from exc
+    except auth_service.SecondFactorUnreachable as exc:
+        raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, "Try again shortly") from exc
     except auth_service.AuthenticationError as exc:
+        await _not_too_fast(started)
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, str(exc)) from exc
 
+    return TokenResponse(access_token=access_token, refresh_token=refresh_token)
+
+
+async def _not_too_fast(started: float) -> None:
+    if settings.PASSWORD_HASH_SCHEME == "argon2id":
+        await asyncio.sleep(max(0.0, settings.LOGIN_FAILURE_MIN_SECONDS - (time.monotonic() - started)))
+
+
+@router.post("/login/mfa", response_model=TokenResponse)
+async def login_second_factor_route(
+    body: SecondFactorRequest, request: Request,
+    db: AsyncSession = Depends(get_db), redis: Redis = Depends(get_redis),
+) -> TokenResponse:
+    client_ip = request.client.host if request.client else "unknown"
+    try:
+        await check_rate_limit(redis, f"rate_limit:login-mfa:{client_ip}")
+        access_token, refresh_token = await auth_service.complete_second_factor(
+            db, redis, challenge=body.challenge, code=body.code, recovery_code=body.recovery_code,
+            user_agent=request.headers.get("user-agent"), ip_address=client_ip,
+        )
+    except (RateLimitExceeded, auth_service.AccountLoginThrottledError) as exc:
+        raise HTTPException(status.HTTP_429_TOO_MANY_REQUESTS, "Too many login attempts") from exc
+    except (auth_service.SecondFactorUnreachable, SecondFactorUnavailable) as exc:
+        raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, "Try again shortly") from exc
+    except auth_service.AuthenticationError as exc:
+        raise HTTPException(status.HTTP_401_UNAUTHORIZED, str(exc)) from exc
     return TokenResponse(access_token=access_token, refresh_token=refresh_token)
 
 

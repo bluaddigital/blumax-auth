@@ -27,6 +27,7 @@ from functools import lru_cache
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 from cryptography.hazmat.primitives.asymmetric.rsa import RSAPrivateKey, RSAPublicKey
+from jose import jwk
 
 from app.core.config import settings
 
@@ -67,6 +68,9 @@ def _load_or_create_dev_key() -> RSAPrivateKey:
 class SigningKeys:
     def __init__(self, private_key: RSAPrivateKey, previous_public_key: RSAPublicKey | None) -> None:
         self.private_key = private_key
+        # Built once: handing python-jose a PEM string made it serialise and
+        # re-parse the private key for every token signed.
+        self.signing_key = jwk.construct(self.private_pem(), ALGORITHM)
         self.public_key: RSAPublicKey = private_key.public_key()
         self.kid = _thumbprint(self.public_key)
         self.previous_public_key = previous_public_key

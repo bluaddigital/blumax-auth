@@ -15,6 +15,8 @@ from __future__ import annotations
 import json
 import sys
 import uuid
+
+import pytest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
@@ -333,13 +335,13 @@ async def test_J_mixed_quality_batch_of_70_rows_classifies_every_category_correc
 
 async def test_K_one_unexpected_db_failure_does_not_abort_the_rest_of_the_batch(db_session):
     """A row that fails at insert time for a reason classify() could not
-    have anticipated (here: a NULL hashed_password slipping through,
-    violating the column's NOT NULL constraint) is caught, rolled back,
+    have anticipated (here: an identifier longer than its column) is caught, rolled back,
     and reported as an error -- rows before and after it in the batch
     still commit successfully. This is the unit-level proof of the
     transaction-safety invariant Step 14's live DEV run also exercises."""
     good_before = _row("good-before@example.test", row_number=1)
-    bad = ValidRow(row_number=2, id=uuid.uuid4(), identifier="bad-null-password@example.test", raw_identifier="bad-null-password@example.test", hashed_password=None, is_active=True)
+    too_long = "x" * 300 + "@example.test"
+    bad = ValidRow(row_number=2, id=uuid.uuid4(), identifier=too_long, raw_identifier=too_long, hashed_password="h", is_active=True)
     good_after = _row("good-after@example.test", row_number=3)
 
     from migrate_core_user import MigrationPlan
@@ -355,3 +357,14 @@ async def test_K_one_unexpected_db_failure_does_not_abort_the_rest_of_the_batch(
         assert row is not None
     missing = (await db_session.execute(select(User).where(User.id == bad.id))).scalar_one_or_none()
     assert missing is None
+
+
+@pytest.mark.parametrize("hashed", [None, "", "   ", 5])
+async def test_a_row_without_a_password_hash_is_never_imported(db_session, hashed):
+    from migrate_core_user import MigrationPlan, parse_row
+
+    raw = {"id": str(uuid.uuid4()), "identifier": "no-password@example.test", "hashed_password": hashed, "is_active": True}
+    assert parse_row(1, raw).field == "hashed_password"
+    slipped = ValidRow(row_number=1, id=uuid.uuid4(), identifier="a@example.test", raw_identifier="a@example.test", hashed_password=hashed, is_active=True)
+    result = await apply_plan(db_session, MigrationPlan(to_insert=[slipped], already_exists=[], duplicates=[], conflicts=[]))
+    assert result.migrated == [] and len(result.errors) == 1
