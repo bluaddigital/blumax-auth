@@ -41,7 +41,7 @@ class TenantOut(BaseModel):
 class InviteIn(BaseModel):
     request_id: uuid.UUID
     email: str = Field(max_length=254)
-    username: str | None = Field(default=None, max_length=64)
+    username: str = Field(max_length=64)
     first_administrator: bool = False
 
 

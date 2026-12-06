@@ -1,16 +1,22 @@
-"""login names unique ignoring case, timestamps required, indexes for the session clean-up
+"""platform-wide login names, timestamps required, indexes for the session clean-up
 
 Revision ID: 010_signin_names_and_cleanup
 Revises: 009_drop_redundant_indexes
-Create Date: 2026-12-05
+Create Date: 2026-12-05 (reworked 2026-12-06)
 
-  * Global accounts: `identifier` and `username` become unique on lower(...) -- login ignores case, so two names
-    differing only by case could not both sign in. The login query uses these indexes.
+  * `username` is unique across the whole platform, ignoring case and outer spaces, whatever the organisation:
+    one unique index on `username_normalized` alone. A trigger keeps that column equal to
+    nullif(lower(btrim(username)), ''), so no application version can leave it out of step. The per-organisation
+    index on (tenant_id, username_normalized) is dropped. Display names are not stored here and are not unique.
+  * `identifier` (the e-mail, or a legacy login name) stays unique, ignoring case, among global accounts only; for an
+    account with an organisation it is unique inside that organisation (index from revision 005), so the same
+    e-mail may belong to accounts in several organisations.
   * The 9 `created_at` / `updated_at` columns the models treat as required are made NOT NULL.
   * Two indexes on refresh_tokens for the clean-up job.
 
-REFUSES to run, changing nothing, while global accounts share a login name ignoring case, or have an identifier
-with outer spaces. It reports counts only; the accounts have to be sorted out by a person.
+REFUSES to run, changing nothing, while two accounts share a username ignoring case, a username equals the
+identifier of a global account (login would be ambiguous), or a global identifier is used twice or has outer spaces.
+It reports counts only; the accounts have to be sorted out by a person.
 
 One transaction, plain CREATE INDEX: these tables are small (staff accounts and their sessions). lock_timeout makes
 the migration give up instead of queueing logins behind it. Older application code runs unchanged on this schema.
@@ -19,6 +25,8 @@ from __future__ import annotations
 
 from alembic import op
 from sqlalchemy import text
+
+from app.models.user import USERNAME_FUNCTION, USERNAME_TRIGGER
 
 revision = "010_signin_names_and_cleanup"
 down_revision = "009_drop_redundant_indexes"
@@ -33,23 +41,28 @@ TIMESTAMPS = {
     "tenant_namespaces": ("created_at", "updated_at"),
 }
 
-_SHARED_NAMES = (
-    "SELECT count(*) FROM (SELECT 1 FROM users WHERE tenant_id IS NULL AND {column} IS NOT NULL "
-    "GROUP BY lower({column}) HAVING count(*) > 1) shared"
+_CHECKS = (
+    ("username value(s) used by more than one account ignoring case",
+     "SELECT count(*) FROM (SELECT 1 FROM users WHERE nullif(lower(btrim(username)), '') IS NOT NULL "
+     "GROUP BY nullif(lower(btrim(username)), '') HAVING count(*) > 1) shared"),
+    ("global identifier value(s) used by more than one global account ignoring case",
+     "SELECT count(*) FROM (SELECT 1 FROM users WHERE tenant_id IS NULL "
+     "GROUP BY lower(identifier) HAVING count(*) > 1) shared"),
+    ("global account(s) with spaces around the identifier",
+     "SELECT count(*) FROM users WHERE tenant_id IS NULL AND identifier <> btrim(identifier)"),
+    ("username(s) equal to the identifier of another global account",
+     "SELECT count(*) FROM users a JOIN users b ON a.id <> b.id AND a.tenant_id IS NULL "
+     "AND lower(a.identifier) = nullif(lower(btrim(b.username)), '')"),
 )
-_PADDED_IDENTIFIERS = "SELECT count(*) FROM users WHERE tenant_id IS NULL AND identifier <> btrim(identifier)"
 
 
 def _check_existing_names() -> None:
     bind = op.get_bind()
     problems = []
-    for column in ("identifier", "username"):
-        count = bind.execute(text(_SHARED_NAMES.format(column=column))).scalar_one()
+    for label, sql in _CHECKS:
+        count = bind.execute(text(sql)).scalar_one()
         if count:
-            problems.append(f"{count} {column} value(s) used by more than one global account ignoring case")
-    padded = bind.execute(text(_PADDED_IDENTIFIERS)).scalar_one()
-    if padded:
-        problems.append(f"{padded} global account(s) with spaces around the identifier")
+            problems.append(f"{count} {label}")
     if problems:
         raise RuntimeError("REFUSED: " + "; ".join(problems) + ". Correct these accounts, then migrate again.")
 
@@ -58,13 +71,22 @@ def upgrade() -> None:
     op.execute("SET LOCAL lock_timeout = '5s'")
     _check_existing_names()
 
-    # New guards first, then drop the case-sensitive ones.
-    for column in ("identifier", "username"):
-        op.create_index(
-            f"uq_users_{column}_global_ci", "users", [text(f"lower({column})")], unique=True,
-            postgresql_where=text("tenant_id IS NULL"),
-        )
-        op.drop_index(f"uq_users_{column}_global", table_name="users")
+    # The trigger first, then bring every row in step with it, then the guards; drop the older ones last.
+    op.execute(USERNAME_FUNCTION)
+    op.execute(USERNAME_TRIGGER)
+    op.execute("UPDATE users SET username_normalized = nullif(lower(btrim(username)), '') "
+               "WHERE username_normalized IS DISTINCT FROM nullif(lower(btrim(username)), '')")
+    op.create_index(
+        "uq_users_username_normalized", "users", ["username_normalized"], unique=True,
+        postgresql_where=text("username_normalized IS NOT NULL"),
+    )
+    op.create_index(
+        "uq_users_identifier_global_ci", "users", [text("lower(identifier)")], unique=True,
+        postgresql_where=text("tenant_id IS NULL"),
+    )
+    op.drop_index("uq_users_identifier_global", table_name="users")
+    op.drop_index("uq_users_username_global", table_name="users")
+    op.drop_index("uq_users_tenant_username", table_name="users")
 
     for table, columns in TIMESTAMPS.items():
         for column in columns:
@@ -86,9 +108,17 @@ def downgrade() -> None:
     for table, columns in TIMESTAMPS.items():
         for column in columns:
             op.alter_column(table, column, nullable=True)
-    for column in ("identifier", "username"):
-        op.create_index(
-            f"uq_users_{column}_global", "users", [column], unique=True,
-            postgresql_where=text("tenant_id IS NULL"),
-        )
-        op.drop_index(f"uq_users_{column}_global_ci", table_name="users")
+    op.create_index(
+        "uq_users_identifier_global", "users", ["identifier"], unique=True, postgresql_where=text("tenant_id IS NULL"),
+    )
+    op.create_index(
+        "uq_users_username_global", "users", ["username"], unique=True, postgresql_where=text("tenant_id IS NULL"),
+    )
+    op.create_index(
+        "uq_users_tenant_username", "users", ["tenant_id", "username_normalized"], unique=True,
+        postgresql_where=text("tenant_id IS NOT NULL AND username_normalized IS NOT NULL"),
+    )
+    op.drop_index("uq_users_identifier_global_ci", table_name="users")
+    op.drop_index("uq_users_username_normalized", table_name="users")
+    op.execute("DROP TRIGGER IF EXISTS users_username_normalized ON users")
+    op.execute("DROP FUNCTION IF EXISTS users_set_username_normalized()")

@@ -61,8 +61,13 @@ async def _tenant(client, headers, tenant_id=APOLLO, code="apollo", name="Apollo
     )
 
 
-async def _invite(client, headers, tenant_id=APOLLO, email="ravi@example.test", username="ravi", **extra):
-    body = {"request_id": str(uuid.uuid4()), "email": email, "username": username, **extra}
+NAMES = {APOLLO: "ravi.apollo", YASHODA: "ravi.yashoda"}
+LOGIN_NAMES = {"apollo": "ravi.apollo", "yashoda": "ravi.yashoda"}
+
+
+async def _invite(client, headers, tenant_id=APOLLO, email="ravi@example.test", username=None, **extra):
+    """Ravi's e-mail is the same in every organisation; his username (the login name) cannot be."""
+    body = {"request_id": str(uuid.uuid4()), "email": email, "username": username or NAMES[tenant_id], **extra}
     return await client.post(f"/admin/tenants/{tenant_id}/invitations", headers=headers, json=body)
 
 
@@ -71,6 +76,8 @@ async def _accept(client, token, password):
 
 
 async def _login(client, who, password, tenant=None):
+    if who == "ravi":  # the account Ravi has in the organisation named
+        who = LOGIN_NAMES[tenant or "apollo"]
     body = {"identifier": who, "password": password}
     if tenant:
         body["tenant"] = tenant
@@ -109,7 +116,8 @@ async def test_first_administrator_of_a_new_tenant_can_be_created_and_sign_in(cl
 
     assert (await _login(client, "ravi", APOLLO_PW, "apollo")).status_code == 401  # no password yet
     assert (await _accept(client, invited.json()["invitation_token"], APOLLO_PW)).status_code == 204
-    signed_in = await _login(client, "Ravi", APOLLO_PW, "apollo")
+    assert (await _login(client, "ravi@example.test", APOLLO_PW)).status_code == 401  # the e-mail is not a login name
+    signed_in = await _login(client, " Ravi.Apollo ", APOLLO_PW)  # no organisation named: the account carries it
     assert signed_in.status_code == 200, signed_in.text
     claims = jwt.get_unverified_claims(signed_in.json()["access_token"])
     assert (claims["sub"], claims["tid"]) == (user_id, str(APOLLO))
@@ -127,7 +135,7 @@ async def test_first_administrator_of_a_new_tenant_can_be_created_and_sign_in(cl
 async def test_repeating_an_invitation_request_creates_nothing(client, control, db_session):
     await _tenant(client, control)
     request_id = str(uuid.uuid4())
-    body = {"request_id": request_id, "email": "ravi@example.test"}
+    body = {"request_id": request_id, "email": "ravi@example.test", "username": "ravi.apollo"}
     first = await client.post(f"/admin/tenants/{APOLLO}/invitations", headers=control, json=body)
     again = await client.post(f"/admin/tenants/{APOLLO}/invitations", headers=control, json=body)
     assert (first.status_code, again.status_code) == (201, 200)
@@ -175,11 +183,12 @@ async def test_an_administrator_reset_ends_the_sessions_when_used(client, contro
 async def test_an_invited_account_cannot_get_in_through_password_reset(client, control):
     await _tenant(client, control)
     await _invite(client, control)
-    r = await client.post(
-        "/auth/password-reset/request", json={"identifier": "ravi@example.test", "tenant": "apollo"},
-        headers={"X-Dev-Tooling-Reveal-Key": settings.DEV_TOOLING_RESET_CODE_REVEAL_KEY},
-    )
-    assert r.status_code == 202 and "dev_reset_code" not in r.json()
+    for who in ("ravi@example.test", "ravi.apollo"):
+        r = await client.post(
+            "/auth/password-reset/request", json={"identifier": who, "tenant": "apollo"},
+            headers={"X-Dev-Tooling-Reveal-Key": settings.DEV_TOOLING_RESET_CODE_REVEAL_KEY},
+        )
+        assert r.status_code == 202 and "dev_reset_code" not in r.json()
 
 
 # -- one account per tenant -------------------------------------------------------------
@@ -206,13 +215,35 @@ async def test_one_tenant_cannot_reissue_for_another_tenants_account(client, con
 
 
 @pytest.mark.parametrize("second", [
-    {"email": "RAVI@example.test", "username": "other"},
-    {"email": "other@example.test", "username": "Ravi"},
+    {"email": "RAVI@example.test", "username": "other.person"},   # same e-mail in the same organisation
+    {"email": "other@example.test", "username": "Ravi.Apollo "},   # same username, other case and spaces
 ])
 async def test_names_are_unique_inside_a_tenant(client, control, second):
     await _tenant(client, control)
     assert (await _invite(client, control)).status_code == 201
     assert (await _invite(client, control, **second)).status_code == 409
+
+
+async def test_a_username_is_unique_across_tenants_but_an_email_is_not(client, control):
+    await _tenant(client, control)
+    await _tenant(client, control, YASHODA, "yashoda", "Yashoda")
+    assert (await _invite(client, control)).status_code == 201
+    # Another organisation may not take the username, in any spelling ...
+    for taken in ("ravi.apollo", "RAVI.APOLLO", " Ravi.Apollo"):
+        r = await _invite(client, control, YASHODA, email="other@example.test", username=taken)
+        assert r.status_code == 409, r.text
+    # ... but the same e-mail address is fine: it is another account, linked to nothing.
+    assert (await _invite(client, control, YASHODA)).status_code == 201
+
+
+@pytest.mark.parametrize("username", [None, "", "ab", "has space", "at@sign"])
+async def test_an_invitation_needs_a_plain_username(client, control, username):
+    await _tenant(client, control)
+    body = {"request_id": str(uuid.uuid4()), "email": "ravi@example.test"}
+    if username is not None:
+        body["username"] = username
+    r = await client.post(f"/admin/tenants/{APOLLO}/invitations", headers=control, json=body)
+    assert r.status_code == 422, r.text
 
 
 # -- the tenant directory -----------------------------------------------------------------
@@ -239,7 +270,7 @@ async def test_a_suspended_tenant_cannot_sign_in_or_refresh(client, control):
     assert (await _tenant(client, control, status="suspended", version=2)).status_code == 200
     assert (await _login(client, "ravi", APOLLO_PW, "apollo")).status_code == 401
     assert (await _refresh(client, session["refresh_token"])).status_code == 401
-    assert (await _invite(client, control, email="new@example.test", username="new")).status_code == 409
+    assert (await _invite(client, control, email="new@example.test", username="newperson")).status_code == 409
     assert (await _tenant(client, control, status="active", version=3)).status_code == 200
     assert (await _refresh(client, session["refresh_token"])).status_code == 200  # nothing was destroyed
 

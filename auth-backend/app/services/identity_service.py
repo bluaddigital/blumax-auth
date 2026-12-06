@@ -9,12 +9,13 @@ this module returns.
 """
 from __future__ import annotations
 
+import re
 import secrets
 import uuid
 
 import structlog
 from redis.asyncio import Redis
-from sqlalchemy import func, or_, select
+from sqlalchemy import and_, func, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -55,27 +56,47 @@ def _generate_temp_password() -> str:
     return secrets.token_urlsafe(18)
 
 
+_NEW_USERNAME = re.compile(r"^[a-z0-9][a-z0-9._-]{2,63}$")
+
+
+def valid_new_username(username: str | None) -> str:
+    """The normalized username of a NEW account of an organisation: required, 3 to 64 plain characters (so the
+    database's lower() and Python's agree, and look-alike characters cannot be used to copy a name)."""
+    value = normalize_username(username)
+    if value is None:
+        raise IdentityError("username is required")
+    if not _NEW_USERNAME.match(value):
+        raise IdentityError(
+            "username: 3 to 64 letters, digits, dots, hyphens or underscores, starting with a letter or digit"
+        )
+    return value
+
+
+async def username_in_use(db: AsyncSession, name: str) -> bool:
+    """Whether this login name (already normalized) is taken: it is the username of ANY account, in any organisation,
+    or the identifier of a global account (those sign in by it, so the name would be ambiguous)."""
+    taken = await db.execute(
+        select(User.id).where(
+            or_(User.username_normalized == name, and_(User.tenant_id.is_(None), func.lower(User.identifier) == name))
+        ).limit(1)
+    )
+    return taken.scalar_one_or_none() is not None
+
+
 async def _free_global_names(
     db: AsyncSession, identifier: str, username: str | None,
 ) -> tuple[str, str | None]:
     """The names a new global account will be stored under, or DuplicateIdentifierError. Login ignores case and
-    accepts either name, so neither may match EITHER login name of another global account."""
+    accepts either name: the username must be free platform-wide, and the identifier may not match a global
+    account's identifier or anyone's username."""
     identifier = normalize_identifier(identifier)
     if not identifier:
         raise IdentityError("identifier must not be blank")
     username = (username or "").strip() or None
-    for label, value in (("identifier", identifier), ("username", username)):
-        if value is None:
-            continue
-        name = func.lower(value)
-        taken = await db.execute(
-            select(User.id).where(
-                User.tenant_id.is_(None),
-                or_(func.lower(User.identifier) == name, func.lower(User.username) == name),
-            ).limit(1)
-        )
-        if taken.scalar_one_or_none() is not None:
-            raise DuplicateIdentifierError(f"{label} already exists: {value!r}")
+    if username is not None and await username_in_use(db, normalize_username(username)):
+        raise DuplicateIdentifierError(f"username already exists: {username!r}")
+    if await username_in_use(db, identifier):
+        raise DuplicateIdentifierError(f"identifier already exists: {identifier!r}")
     return identifier, username
 
 
@@ -92,17 +113,6 @@ async def _commit_new_identity(
     except IntegrityError as exc:  # a concurrent create won the race on a unique index
         await db.rollback()
         raise DuplicateIdentifierError("identifier, username, id or tenant code already exists") from exc
-
-
-async def tenant_name_taken(db: AsyncSession, tenant_id: uuid.UUID, names: set[str]) -> bool:
-    """Whether any of these (normalized) login names is either login name of an account in this tenant."""
-    clash = await db.execute(
-        select(User.id).where(
-            User.tenant_id == tenant_id,
-            or_(func.lower(User.identifier).in_(names), User.username_normalized.in_(names)),
-        ).limit(1)
-    )
-    return clash.scalar_one_or_none() is not None
 
 
 async def create_identity(
@@ -164,12 +174,9 @@ async def _create_tenant_identity(
     db: AsyncSession, *, tenant_id: uuid.UUID, tenant_slug: str | None, identifier: str,
     password: str | None, username: str | None, created_user_id: uuid.UUID | None,
 ) -> tuple[User, str | None]:
-    """A tenant-scoped account (owner decision 2026-11-28): unique only
-    within `tenant_id`. The same identifier/username in another tenant is a
-    separate account and is never looked at, let alone linked. Within the
-    tenant, a login name may not collide with EITHER login column of
-    another account (identifier "ravi" vs another account's username
-    "ravi" would make login ambiguous)."""
+    """An account of exactly one organisation (owner decision 2026-12-06). The username -- required -- is unique across
+    the whole platform; the e-mail (`identifier`) is unique only inside the organisation, so the same person may hold
+    accounts in several organisations, each linked to nothing else (not by e-mail, username or phone)."""
     if not settings.tenant_scoped_identity_enabled:
         raise TenantScopedIdentityDisabledError(
             "tenant-scoped identities are disabled (TENANT_SCOPED_IDENTITY_MODE=off)"
@@ -177,10 +184,16 @@ async def _create_tenant_identity(
     norm_identifier = normalize_identifier(identifier)
     if not norm_identifier:
         raise IdentityError("identifier must not be blank")
-    norm_username = normalize_username(username)
-    names = {norm_identifier} | ({norm_username} if norm_username else set())
-    if await tenant_name_taken(db, tenant_id, names):
-        raise DuplicateIdentifierError("identifier or username already exists in this tenant")
+    norm_username = valid_new_username(username)
+    if await username_in_use(db, norm_username):
+        raise DuplicateIdentifierError("username already exists")
+    same_email = (
+        await db.execute(
+            select(User.id).where(User.tenant_id == tenant_id, User.identifier == norm_identifier).limit(1)
+        )
+    ).scalar_one_or_none()
+    if same_email is not None:
+        raise DuplicateIdentifierError("e-mail already exists in this organisation")
 
     if tenant_slug is not None:
         await _register_tenant_slug(db, tenant_id=tenant_id, tenant_slug=tenant_slug)
@@ -198,8 +211,7 @@ async def _create_tenant_identity(
 
     user = User(
         id=uuid.uuid4(), tenant_id=tenant_id, identifier=norm_identifier,
-        username=username.strip() if username and username.strip() else None,
-        username_normalized=norm_username,
+        username=username.strip(), username_normalized=norm_username,
         hashed_password=await hash_password_async(raw_password), is_active=True,
     )
     await _commit_new_identity(db, user, actor_id=created_user_id)
