@@ -234,16 +234,13 @@ def _pkce_matches(verifier: str, challenge: str) -> bool:
 
 
 async def exchange_code(
-    db: AsyncSession, redis: Redis, *, client_id: str, code: str, redirect_uri: str, code_verifier: str,
+    db: AsyncSession, redis: Redis, *, client: OAuthClient, code: str, redirect_uri: str, code_verifier: str,
     user_agent: str | None, ip_address: str | None,
 ) -> dict:
     """Tokens for a code. Every failure is `invalid_grant` (one answer for unknown, used, expired, mismatched)."""
     grant = OidcError("invalid_grant", "the code is invalid, used or expired")
     if not _VERIFIER.match(code_verifier or ""):
         raise grant
-    client = await get_client(db, client_id)
-    if client is None:
-        raise OidcError("invalid_client", "unknown client")
     try:
         raw = await redis.getdel(_code_key(code))
     except RedisError as exc:

@@ -22,6 +22,7 @@ from app.core.mfa_keys import SecondFactorUnavailable
 from app.core.rate_limit import RateLimitExceeded, check_rate_limit
 from app.core.security import verify_password_constant_time_async
 from app.core.session_revocation import revoke_session
+from app.models.oauth_client import OAuthClient
 from app.models.session import AuthSession
 from app.models.user import User
 from app.services import auth_service, mfa_service, oidc_service, records, session_service
@@ -229,13 +230,15 @@ def _token_error(code: str, description: str, status_code: int = 400) -> JSONRes
     )
 
 
-async def _authenticate_client(db: AsyncSession, client_id: str, secret: str) -> None:
-    """A confidential client (a portal's own server) must present its secret; a public one is held to PKCE alone."""
+async def _authenticate_client(db: AsyncSession, client_id: str, secret: str) -> OAuthClient:
+    """A confidential client (a portal's own server) must present its secret; a public one is held to PKCE alone.
+    Returns the client so the rest of the request does not read it again."""
     client = await oidc_service.get_client(db, client_id)
     if client is None:
         raise oidc_service.OidcError("invalid_client", "unknown client")
     if client.secret_hash is not None and not await verify_password_constant_time_async(secret, client.secret_hash):
         raise oidc_service.OidcError("invalid_client", "client authentication failed")
+    return client
 
 
 @oauth_router.post("/oauth/token")
@@ -247,17 +250,14 @@ async def token(
     form = await _form(request)
     grant, client_id = form.get("grant_type"), form.get("client_id", "")
     try:
-        await _authenticate_client(db, client_id, form.get("client_secret", ""))
+        client = await _authenticate_client(db, client_id, form.get("client_secret", ""))
         if grant == "authorization_code":
             body = await oidc_service.exchange_code(
-                db, redis, client_id=client_id, code=form.get("code", ""), redirect_uri=form.get("redirect_uri", ""),
+                db, redis, client=client, code=form.get("code", ""), redirect_uri=form.get("redirect_uri", ""),
                 code_verifier=form.get("code_verifier", ""), user_agent=request.headers.get("user-agent"),
                 ip_address=_ip(request),
             )
         elif grant == "refresh_token":
-            client = await oidc_service.get_client(db, client_id)
-            if client is None:
-                raise oidc_service.OidcError("invalid_client", "unknown client")
             try:
                 access, refresh = await auth_service.refresh(
                     db, refresh_token=form.get("refresh_token", ""), redis=redis, client_id=client.client_id,
