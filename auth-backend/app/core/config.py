@@ -189,6 +189,12 @@ class Settings(BaseSettings):
     OIDC_TRANSACTION_TTL_SECONDS: int = 600
     OIDC_CODE_TTL_SECONDS: int = 60
     OIDC_ID_TOKEN_TTL_SECONDS: int = 300
+    # Single sign-on session: after a password (and second-factor) sign-in the browser holds one opaque cookie, so the
+    # next product, or the same product after a reload, gets a code without asking again. Off by default: with it off,
+    # every authorize request without a transaction answers prompt=none with login_required, as before. The lifetime is
+    # absolute (not extended by use); ending sessions, a password change or a deactivation end it at once.
+    OIDC_SSO_ENABLED: bool = False
+    OIDC_SSO_TTL_SECONDS: int = 8 * 60 * 60
     MFA_CHALLENGE_MAX_ATTEMPTS: int = 5
     TOTP_ISSUER_NAME: str = "BluMax"
     # An administrator's deactivation and password reset (/admin/identities) end the user's access tokens through the Redis
