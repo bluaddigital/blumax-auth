@@ -1,11 +1,10 @@
-"""Tenant-scoped staff identity (owner decision 2026-11-28):
+"""Accounts of one organisation each (owner decisions 2026-11-28 and 2026-12-06):
 
-  "One tenant = one customer hospital organization = its own staff
-   identity namespace."
-
-Ravi at Apollo and Ravi at Yashoda are two separate accounts with
-different ids, credentials and roles, never linked automatically, and a
-token carries exactly one tenant with that tenant's account id as `sub`.
+One account belongs to exactly one organisation. The username is the login name and is unique across the whole
+platform; the e-mail may repeat across organisations but is never a login name. The same person at Apollo and at
+Yashoda holds two accounts -- different ids, usernames, credentials and roles, never linked automatically -- and a
+token carries exactly one tenant with that account's id as `sub`. The organisation comes from the account, never
+from the request.
 """
 from __future__ import annotations
 
@@ -41,8 +40,14 @@ async def _admin_headers(client: AsyncClient, make_service_account) -> dict:
     return {"Authorization": f"Bearer {r.json()['access_token']}"}
 
 
+NAMES = {
+    "apollo": "ravi.apollo", str(APOLLO): "ravi.apollo",
+    "yashoda": "ravi.yashoda", str(YASHODA): "ravi.yashoda",
+}
+
+
 async def _create(client, headers, *, tenant_id, password, tenant_slug=None,
-                  identifier="ravi@example.test", username="ravi"):
+                  identifier="ravi@example.test", username="ravi.apollo"):
     body = {"identifier": identifier, "username": username, "password": password, "tenant_id": str(tenant_id)}
     if tenant_slug is not None:
         body["tenant_slug"] = tenant_slug
@@ -52,14 +57,18 @@ async def _create(client, headers, *, tenant_id, password, tenant_slug=None,
 @pytest.fixture
 async def two_ravis(client: AsyncClient, make_service_account, mode_on) -> dict:
     headers = await _admin_headers(client, make_service_account)
-    a = await _create(client, headers, tenant_id=APOLLO, tenant_slug="apollo", password=APOLLO_PW)
-    y = await _create(client, headers, tenant_id=YASHODA, tenant_slug="Yashoda", password=YASHODA_PW)
+    a = await _create(client, headers, tenant_id=APOLLO, tenant_slug="apollo", password=APOLLO_PW,
+                      username="ravi.apollo")
+    y = await _create(client, headers, tenant_id=YASHODA, tenant_slug="Yashoda", password=YASHODA_PW,
+                      username="ravi.yashoda")
     assert a.status_code == 201, a.text
     assert y.status_code == 201, y.text
     return {"apollo": a.json()["id"], "yashoda": y.json()["id"], "headers": headers}
 
 
-async def _login(client, *, tenant, password, identifier="ravi", **extra):
+async def _login(client, *, tenant, password, identifier=None, **extra):
+    """By default signs in as the username of the account at `tenant` (the hospital code is only a check)."""
+    identifier = identifier or NAMES.get(str(tenant).lower(), "ravi.apollo")
     body = {"identifier": identifier, "password": password, **extra}
     if tenant is not None:
         body["tenant"] = tenant
@@ -80,46 +89,65 @@ async def test_mode_off_refuses_tenant_scoped_creation(client: AsyncClient, make
     assert r.status_code == 400
 
 
-async def test_same_username_in_two_tenants_is_two_accounts(two_ravis, db_session: AsyncSession):
+async def test_two_organisations_two_accounts_with_the_same_email(two_ravis, db_session: AsyncSession):
     assert two_ravis["apollo"] != two_ravis["yashoda"]
     rows = (await db_session.execute(select(User).order_by(User.tenant_id))).scalars().all()
     assert [(r.tenant_id, r.username_normalized, r.identifier) for r in rows] == [
-        (APOLLO, "ravi", "ravi@example.test"), (YASHODA, "ravi", "ravi@example.test"),
+        (APOLLO, "ravi.apollo", "ravi@example.test"), (YASHODA, "ravi.yashoda", "ravi@example.test"),
     ]
 
 
-@pytest.mark.parametrize("identifier,username", [
-    ("other@example.test", "RAVI "),          # same username, different case/space
-    ("RAVI@example.test", "someone-else"),    # same email, different case
-    ("ravi", "x"),                            # identifier equal to another account's username
+@pytest.mark.parametrize("tenant,identifier,username", [
+    (APOLLO, "other@example.test", " RAVI.Apollo "),      # same username, other case/spaces, same organisation
+    (YASHODA, "other@example.test", "Ravi.Apollo"),       # same username in ANOTHER organisation
+    (APOLLO, "RAVI@example.test", "someone-else"),        # same e-mail, other case, same organisation
 ])
-async def test_duplicate_in_same_tenant_rejected(client, two_ravis, identifier, username):
-    r = await _create(client, two_ravis["headers"], tenant_id=APOLLO, password="p-123456789",
+async def test_duplicate_rejected(client, two_ravis, tenant, identifier, username):
+    r = await _create(client, two_ravis["headers"], tenant_id=tenant, password="p-123456789-long",
                       identifier=identifier, username=username)
     assert r.status_code == 409, r.text
 
 
+@pytest.mark.parametrize("username", [None, "", "ab", "a b c", "-start", "name@host", "x" * 65, "ravi/x"])
+async def test_username_is_required_and_plain(client, two_ravis, username):
+    r = await _create(client, two_ravis["headers"], tenant_id=APOLLO, password="p-123456789-long",
+                      identifier="fresh@example.test", username=username)
+    assert r.status_code == 400, r.text
+
+
 async def test_tenant_slug_cannot_be_repointed(client, two_ravis):
     r = await _create(client, two_ravis["headers"], tenant_id=uuid.uuid4(), tenant_slug="apollo",
-                      password="p-123456789", identifier="new@example.test", username="new")
+                      password="p-123456789", identifier="new@example.test", username="newperson")
     assert r.status_code == 409
     r = await _create(client, two_ravis["headers"], tenant_id=APOLLO, tenant_slug="apollo-2",
-                      password="p-123456789", identifier="new@example.test", username="new")
+                      password="p-123456789", identifier="new@example.test", username="newperson")
     assert r.status_code == 409
 
 
-async def test_global_identity_creation_unchanged_and_independent_of_tenant_rows(client, two_ravis):
-    # A global account may reuse a name that exists inside tenants -- the
-    # namespaces are disjoint.
+async def test_global_accounts_share_the_one_username_namespace(client, two_ravis):
+    """A legacy global account may not take a username that exists inside an organisation, nor an identifier that
+    is somebody's username; it may reuse an e-mail."""
+    headers = two_ravis["headers"]
     r = await client.post("/admin/identities", json={
-        "identifier": "ravi@example.test", "username": "ravi", "password": "global-pw-123",
-    }, headers=two_ravis["headers"])
+        "identifier": "ravi@example.test", "username": "RAVI.apollo", "password": "global-pw-123",
+    }, headers=headers)
+    assert r.status_code == 409
+    r = await client.post("/admin/identities", json={"identifier": "ravi.yashoda", "password": "global-pw-123"},
+                          headers=headers)
+    assert r.status_code == 409
+    r = await client.post("/admin/identities", json={
+        "identifier": "ravi@example.test", "username": "ravi.global", "password": "global-pw-123",
+    }, headers=headers)
     assert r.status_code == 201, r.text
     assert r.json()["tenant_id"] is None
     r = await client.post("/admin/identities", json={
-        "identifier": "ravi@example.test", "password": "global-pw-123",
-    }, headers=two_ravis["headers"])
-    assert r.status_code == 409
+        "identifier": "RAVI@example.test", "password": "global-pw-123",
+    }, headers=headers)
+    assert r.status_code == 409  # two GLOBAL accounts cannot share an identifier
+    # And an organisation account may not take a username that is a global account's identifier.
+    r = await _create(client, headers, tenant_id=APOLLO, password="p-123456789-long",
+                      identifier="n@example.test", username="ravi@example.test")
+    assert r.status_code == 400
 
 
 # --- login -------------------------------------------------------------------
@@ -139,16 +167,25 @@ async def test_each_tenant_password_authenticates_only_its_own_account(client, t
     # One tenant's password never authenticates the other tenant's account.
     assert (await _login(client, tenant="yashoda", password=APOLLO_PW)).status_code == 401
     assert (await _login(client, tenant="apollo", password=YASHODA_PW)).status_code == 401
-    # By email, by tenant UUID.
-    r = await _login(client, tenant=str(APOLLO), password=APOLLO_PW, identifier="Ravi@Example.test")
+    # Username in other case with spaces, with the organisation named by UUID.
+    r = await _login(client, tenant=str(APOLLO), password=APOLLO_PW, identifier=" RAVI.Apollo ")
     assert r.status_code == 200
     assert (await _me(client, r.json()["access_token"])).json()["sub"] == two_ravis["apollo"]
 
 
-async def test_tenant_scoped_account_unreachable_without_tenant(client, two_ravis):
-    assert (await _login(client, tenant=None, password=APOLLO_PW)).status_code == 401
-    assert (await _login(client, tenant=None, password=APOLLO_PW,
-                         identifier="ravi@example.test")).status_code == 401
+async def test_username_alone_signs_in_and_the_organisation_comes_from_the_account(client, two_ravis):
+    r = await _login(client, tenant=None, password=APOLLO_PW)
+    assert r.status_code == 200, r.text
+    me = (await _me(client, r.json()["access_token"])).json()
+    assert (me["sub"], me["tid"]) == (two_ravis["apollo"], str(APOLLO))
+    # The e-mail is not a login name for an account of an organisation, even though it is unique within it.
+    for who in ("ravi@example.test", "RAVI@EXAMPLE.TEST"):
+        assert (await _login(client, tenant=None, password=APOLLO_PW, identifier=who)).status_code == 401
+    # A hospital code naming another organisation does not find the account, however it is spelt.
+    r = await _login(client, tenant="yashoda", password=APOLLO_PW, identifier="ravi.apollo")
+    assert r.status_code == 401
+    r = await _login(client, tenant=None, password=APOLLO_PW, tenant_id=str(YASHODA))
+    assert r.status_code == 401
 
 
 async def test_unknown_tenant_and_conflicting_tenant_id_refused(client, two_ravis):
@@ -237,22 +274,25 @@ async def test_logout_everywhere_in_one_tenant_leaves_the_other_alone(client, tw
     assert (await client.post("/auth/refresh", json={"refresh_token": y["refresh_token"]})).status_code == 200
 
 
-async def test_password_reset_is_tenant_bound(client, two_ravis, db_session):
+async def test_password_reset_starts_from_the_username(client, two_ravis, db_session):
     y = (await _login(client, tenant="yashoda", password=YASHODA_PW)).json()
 
-    # Without a tenant, a tenant-scoped account is not found (no code issued).
+    # The e-mail alone finds nothing (and the answer is the same): no code issued.
     r = await client.post("/auth/password-reset/request", json={"identifier": "ravi@example.test"}, headers=REVEAL)
     assert r.status_code == 202 and "dev_reset_code" not in r.json()
-
+    # A hospital code naming another organisation finds nothing either.
     r = await client.post("/auth/password-reset/request",
-                          json={"identifier": "ravi", "tenant": "apollo"}, headers=REVEAL)
+                          json={"identifier": "ravi.apollo", "tenant": "yashoda"}, headers=REVEAL)
+    assert "dev_reset_code" not in r.json()
+
+    r = await client.post("/auth/password-reset/request", json={"identifier": "Ravi.Apollo"}, headers=REVEAL)
     code = r.json()["dev_reset_code"]
     r = await client.post("/auth/password-reset/confirm", json={"reset_code": code, "new_password": "new-apollo-pw-1"})
     assert r.status_code == 204
 
     assert (await _login(client, tenant="apollo", password="new-apollo-pw-1")).status_code == 200
     assert (await _login(client, tenant="apollo", password=APOLLO_PW)).status_code == 401
-    # Yashoda's ravi: same password, same live session.
+    # The other organisation's account: same e-mail, untouched password, same live session.
     assert (await _login(client, tenant="yashoda", password=YASHODA_PW)).status_code == 200
     assert (await _me(client, y["access_token"])).status_code == 200
     assert (await client.post("/auth/refresh", json={"refresh_token": y["refresh_token"]})).status_code == 200
@@ -310,7 +350,7 @@ async def test_failed_logins_are_limited_per_account_in_a_tenant(client, two_rav
         assert (await _login(client, tenant="apollo", password="wrong")).status_code == 401
     # even the right password is refused while the limit holds
     assert (await _login(client, tenant="apollo", password=APOLLO_PW)).status_code == 429
-    # the same username at another hospital is a different account, unaffected
+    # the other organisation's account is a different account, unaffected
     assert (await _login(client, tenant="yashoda", password=YASHODA_PW)).status_code == 200
 
 

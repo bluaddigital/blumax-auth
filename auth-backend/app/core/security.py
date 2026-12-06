@@ -211,7 +211,7 @@ def create_access_token(
     )
     keys = signing_keys()
     token = jwt.encode(
-        claims.to_dict(), keys.private_pem(), algorithm=ALGORITHM,
+        claims.to_dict(), keys.signing_key, algorithm=ALGORITHM,
         headers={"kid": keys.kid},
     )
     return token, jti
@@ -237,7 +237,7 @@ def create_refresh_token(
         payload["btid"] = str(bound_tenant_id)
     keys = signing_keys()
     return jwt.encode(
-        payload, keys.private_pem(), algorithm=ALGORITHM,
+        payload, keys.signing_key, algorithm=ALGORITHM,
         headers={"kid": keys.kid},
     )
 
@@ -255,7 +255,7 @@ def create_service_token(*, service_account_id: uuid.UUID, name: str) -> tuple[s
     )
     keys = signing_keys()
     token = jwt.encode(
-        claims.to_dict(), keys.private_pem(), algorithm=ALGORITHM,
+        claims.to_dict(), keys.signing_key, algorithm=ALGORITHM,
         headers={"kid": keys.kid},
     )
     return token, jti
@@ -285,7 +285,7 @@ def create_scoped_service_token(
     claims["tid"] = str(tenant_id)
     claims["scope"] = " ".join(sorted(set(actions)))
     keys = signing_keys()
-    token = jwt.encode(claims, keys.private_pem(), algorithm=ALGORITHM, headers={"kid": keys.kid})
+    token = jwt.encode(claims, keys.signing_key, algorithm=ALGORITHM, headers={"kid": keys.kid})
     return token, jti
 
 

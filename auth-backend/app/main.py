@@ -5,6 +5,10 @@ phase explicitly repoints a consumer at this service.
 """
 from __future__ import annotations
 
+import asyncio
+import contextlib
+from collections.abc import AsyncIterator
+
 import structlog
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
@@ -17,7 +21,9 @@ from app.api.routes import health_router, jwks_router, router
 from app.api.service_routes import service_router
 from app.api.sso_routes import sso_router
 from app.core.config import settings
+from app.core.database import AsyncSessionLocal
 from app.core.log_safety import exception_processor, redact_sensitive_keys
+from app.services import session_cleanup
 
 structlog.configure(
     processors=[
@@ -37,8 +43,27 @@ structlog.configure(
 )
 
 
+@contextlib.asynccontextmanager
+async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+    task = None
+    if settings.SESSION_CLEANUP_INTERVAL_SECONDS > 0:
+        task = asyncio.create_task(session_cleanup.run_periodically(
+            AsyncSessionLocal,
+            interval_seconds=settings.SESSION_CLEANUP_INTERVAL_SECONDS,
+            retention_days=settings.REFRESH_ROW_RETENTION_DAYS,
+        ))
+    try:
+        yield
+    finally:
+        if task is not None:
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+
+
 def create_app() -> FastAPI:
     app = FastAPI(
+        lifespan=lifespan,
         title="Blumax Auth",
         description="Centralized identity/authentication. Verification-only "
         "consumers should keep using the blumax_auth package; this service "

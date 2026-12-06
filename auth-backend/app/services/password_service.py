@@ -21,7 +21,6 @@ import uuid
 
 import structlog
 from redis.asyncio import Redis
-from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
@@ -30,7 +29,7 @@ from app.core.security import hash_password_async, verify_password_constant_time
 from app.core.session_revocation import revoke_user_sessions
 from app.models.user import User
 from app.services.auth_service import (
-    find_tenant_user,
+    login_user_stmt,
     resolve_tenant_ref,
     revoke_all_refresh_tokens_stmt,
 )
@@ -75,24 +74,14 @@ async def request_password_reset(
     client -- see docs/PHASE5_BLUMAX_AUTH_CAPABILITY_COMPLETION.md's
     password-management section for why the transport step is explicitly
     out of scope for this phase."""
-    user: User | None
-    if tenant is not None and tenant.strip() and settings.tenant_scoped_identity_enabled:
-        # Tenant-bound (2026-11-28): resolved inside the named tenant only --
-        # a reset for Apollo's ravi can never select Yashoda's ravi. Falls
-        # back to a GLOBAL legacy account with that exact identifier, the
-        # same fallback login applies; a tenant-scoped account is never
-        # reachable through another tenant or through no tenant.
-        resolved = await resolve_tenant_ref(db, tenant)
+    # Recovery starts from the username, like sign-in (the e-mail of an account with an organisation is not a login
+    # name); a code naming another organisation finds nothing.
+    user = (await db.execute(login_user_stmt(identifier))).scalar_one_or_none()
+    if (
+        user is not None and user.tenant_id is not None and tenant is not None and tenant.strip()
+        and settings.tenant_scoped_identity_enabled and await resolve_tenant_ref(db, tenant) != user.tenant_id
+    ):
         user = None
-        if resolved is not None:
-            user = await find_tenant_user(db, tenant_id=resolved, identifier=identifier)
-            if user is None:
-                user = (
-                    await db.execute(select(User).where(User.identifier == identifier, User.tenant_id.is_(None)))
-                ).scalar_one_or_none()
-    else:
-        result = await db.execute(select(User).where(User.identifier == identifier, User.tenant_id.is_(None)))
-        user = result.scalar_one_or_none()
     if user is None or not user.is_active:
         logger.info("password.reset_request.noop", identifier=identifier)
         return None
