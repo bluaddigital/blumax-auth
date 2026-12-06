@@ -206,6 +206,9 @@ async def second_factor(
             db, redis, challenge=challenge,
             code=code if _DIGITS.match(code) else None, recovery_code=None if _DIGITS.match(code) else code,
         )
+        # The code was just spent (authenticator step recorded, or recovery code marked used): keep that BEFORE a
+        # sign-in code is issued, or the same code could be used again (found by the staging browser test, 6 Dec).
+        await db.commit()
         return await _finish(redis, db, txn, user=user, amr=amr, claims=claims, bound=bound)
     except auth_service.AccountLoginThrottledError:
         return _page(pages.message("Too many attempts", "Sign in again after a few minutes."), 429)

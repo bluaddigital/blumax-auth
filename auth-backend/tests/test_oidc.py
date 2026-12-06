@@ -348,6 +348,38 @@ async def test_an_account_with_a_second_factor_is_asked_for_it(client, product, 
     assert _claims(tokens["access_token"])["amr"] == ["pwd", "otp"]
 
 
+async def test_a_spent_second_factor_code_cannot_be_used_again_in_the_browser_flow(
+    client, product, test_user, db_session, tmp_path, monkeypatch,
+):
+    """Found by the staging browser test: the handler did not keep the 'used' mark, so the same authenticator code
+    (and the same recovery code) signed in again."""
+    path = tmp_path / "mfa.key"
+    path.write_text(Fernet.generate_key().decode() + "\n")
+    monkeypatch.setattr(settings, "MFA_SECRET_KEY_FILE", str(path))
+    first = await client.post("/auth/login", json={"identifier": "alice", "password": PW})
+    headers = {"Authorization": f"Bearer {first.json()['access_token']}"}
+    r = await client.post("/auth/mfa/totp", headers=headers, json={"current_password": PW})
+    secret = r.json()["secret"]
+    confirmed = await client.post("/auth/mfa/totp/confirm", headers=headers,
+                                  json={"factor_id": r.json()["factor_id"], "code": pyotp.TOTP(secret).now()})
+    recovery = confirmed.json()["recovery_codes"][0]
+
+    async def second_factor_with(code: str):
+        _, challenge = _pkce()
+        txn, cookie, step = await _sign_in(client, challenge)
+        chal = re.search(r"name=challenge value='([^']+)'", step.text).group(1)
+        return await _post(client, "/oauth/authorize/second-factor", cookie, txn=txn, challenge=chal, code=code)
+
+    code = pyotp.TOTP(secret).at(int(time.time()) + 30)   # a step after the one used to confirm
+    assert (await second_factor_with(code)).status_code == 303
+    again = await second_factor_with(code)
+    assert again.status_code == 401 and "location" not in again.headers
+
+    assert (await second_factor_with(recovery)).status_code == 303
+    again = await second_factor_with(recovery)
+    assert again.status_code == 401 and "location" not in again.headers
+
+
 async def test_a_second_factor_answer_needs_the_same_browser(client, product, test_user, db_session, tmp_path, monkeypatch):
     path = tmp_path / "mfa.key"
     path.write_text(Fernet.generate_key().decode() + "\n")
