@@ -644,3 +644,12 @@ async def test_a_logout_without_a_valid_id_token_leaves_the_sign_in_session_alon
         assert out.status_code == 200 and SSO not in out.headers.get("set-cookie", "")
     r, verifier = await _silent(client, cookie, prompt="none")
     assert (await _exchange(client, _code_from(r), verifier)).status_code == 200
+
+
+async def test_outside_development_the_cookie_is_secure(client, product, test_user, sso_on, monkeypatch):
+    monkeypatch.setattr(settings, "ENVIRONMENT", "production")
+    client.cookies.clear()
+    _, challenge = _pkce()
+    _, _, done = await _sign_in(client, challenge)
+    header = next(h for h in done.headers.get_list("set-cookie") if h.startswith(SSO + "="))
+    assert "secure" in header.lower()
