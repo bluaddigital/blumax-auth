@@ -8,7 +8,7 @@ RUN pip install --no-cache-dir uv
 COPY pyproject.toml ./
 
 RUN uv venv .venv && \
-    uv pip install --no-cache-dir -e ".[dev]" --python .venv/bin/python
+    uv pip install --no-cache-dir -e . --python .venv/bin/python
 
 # ─── Stage 2: runtime ───────────────────────────────────────────────────────
 FROM python:3.12-slim AS runtime

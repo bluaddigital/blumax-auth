@@ -25,6 +25,7 @@ from app.api.deps import get_db, require_service_account
 from app.core.config import settings
 from app.models.service_account import ServiceAccount
 from app.models.service_account_grant import ServiceAccountGrant
+from app.services import records
 
 logger = structlog.get_logger(__name__)
 grant_router = APIRouter(prefix="/admin/service-grants", tags=["service-grants-admin"])
@@ -112,6 +113,11 @@ async def set_tenant_grants_route(
     stale = [sid for sid in existing if sid not in keep]
     if stale:
         await db.execute(delete(ServiceAccountGrant).where(ServiceAccountGrant.id.in_([existing[s].id for s in stale])))
+    if created or updated or stale:
+        records.record(
+            db, "service_grants_changed", tenant_id=tenant_id, actor_type="service", actor_id=caller.id,
+            audience=body.audience, created=created, updated=updated, deleted=len(stale),
+        )
     await db.commit()
     result = TenantGrantsResult(tenant_id=tenant_id, audience=body.audience, created=created, updated=updated,
                                 deleted=len(stale), unchanged=unchanged)

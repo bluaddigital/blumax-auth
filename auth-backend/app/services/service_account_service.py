@@ -15,6 +15,7 @@ from app.core.security import (
 )
 from app.models.service_account import ServiceAccount
 from app.models.service_account_grant import ServiceAccountGrant
+from app.services import records
 
 logger = structlog.get_logger(__name__)
 
@@ -28,6 +29,15 @@ class ServiceGrantError(Exception):
     hint which part failed or whether a grant exists for another tenant); the precise reason is logged."""
 
 
+async def _record_refusal(db: AsyncSession, account: ServiceAccount | None, reason: str, client_id: str) -> None:
+    records.record(
+        db, "service_sign_in", "failure", actor_type="service" if account is not None else "anonymous",
+        actor_id=account.id if account is not None else None, reason=reason,
+        name_digest=None if account is not None else records.name_digest(client_id),
+    )
+    await db.commit()
+
+
 async def _authenticate(db: AsyncSession, *, client_id: str, client_secret: str) -> ServiceAccount:
     result = await db.execute(select(ServiceAccount).where(ServiceAccount.client_id == client_id))
     account = result.scalar_one_or_none()
@@ -37,13 +47,23 @@ async def _authenticate(db: AsyncSession, *, client_id: str, client_secret: str)
     secret_ok = await verify_password_constant_time_async(
         client_secret, account.client_secret_hash if account is not None else None
     )
+    now = datetime.now(UTC)
+    if secret_ok and account.secret_expires_at is not None and account.secret_expires_at <= now:
+        secret_ok = False
+    if (
+        not secret_ok and account is not None and account.previous_secret_hash is not None
+        and account.previous_secret_expires_at is not None and account.previous_secret_expires_at > now
+    ):
+        secret_ok = await verify_password_constant_time_async(client_secret, account.previous_secret_hash)
 
     if account is None or not secret_ok:
         logger.info("service_token.failed", client_id=client_id, reason="invalid_credentials")
+        await _record_refusal(db, account, "invalid_credentials", client_id)
         raise ServiceAuthenticationError("Invalid credentials")
 
     if not account.is_active:
         logger.info("service_token.failed", client_id=client_id, reason="inactive")
+        await _record_refusal(db, account, "inactive", client_id)
         raise ServiceAuthenticationError("Service account is deactivated")
     return account
 
