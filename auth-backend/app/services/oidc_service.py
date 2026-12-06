@@ -27,7 +27,7 @@ from app.core.config import settings
 from app.core.keys import signing_keys
 from app.models.oauth_client import OAuthClient
 from app.models.user import User
-from app.services import auth_service
+from app.services import auth_service, mfa_service
 
 logger = structlog.get_logger(__name__)
 
@@ -144,6 +144,63 @@ async def drop_transaction(redis: Redis, txn_id: str) -> None:
         pass  # expires by itself
 
 
+# ── enrolment ticket (a required second factor set up during sign-in) ─────────
+
+def _ticket_key(ticket: str) -> str:
+    return f"oidc_enrol:{hashlib.sha256(ticket.encode()).hexdigest()}"
+
+
+async def start_ticket(redis: Redis, txn: Transaction, user: User) -> str:
+    """Proof that this browser's sign-in has just verified this account's password; lets it set up a second factor."""
+    ticket = secrets.token_urlsafe(32)
+    try:
+        await redis.set(
+            _ticket_key(ticket), json.dumps({"user": str(user.id), "txn": txn.id, "stage": "pending"}),
+            ex=settings.OIDC_TRANSACTION_TTL_SECONDS,
+        )
+    except RedisError as exc:
+        raise OidcUnavailable() from exc
+    return ticket
+
+
+async def load_ticket(redis: Redis, ticket: str, txn: Transaction, *, stage: str, count_try: bool) -> uuid.UUID | None:
+    """The account of a ticket made for THIS transaction and at this stage. Wrong codes use up tries."""
+    try:
+        raw = await redis.get(_ticket_key(ticket)) if ticket else None
+        if raw is None:
+            return None
+        state = json.loads(raw)
+        if state["txn"] != txn.id or state["stage"] != stage:
+            return None
+        if count_try:
+            tries = await redis.incr(_ticket_key(ticket) + ":tries")
+            await redis.expire(_ticket_key(ticket) + ":tries", settings.OIDC_TRANSACTION_TTL_SECONDS)
+            if tries > settings.MFA_CHALLENGE_MAX_ATTEMPTS:
+                await redis.delete(_ticket_key(ticket))
+                return None
+    except RedisError as exc:
+        raise OidcUnavailable() from exc
+    return uuid.UUID(state["user"])
+
+
+async def advance_ticket(redis: Redis, ticket: str) -> None:
+    try:
+        raw = await redis.get(_ticket_key(ticket))
+        if raw is not None:
+            state = json.loads(raw)
+            state["stage"] = "confirmed"
+            await redis.set(_ticket_key(ticket), json.dumps(state), ex=settings.OIDC_TRANSACTION_TTL_SECONDS)
+    except RedisError as exc:
+        raise OidcUnavailable() from exc
+
+
+async def use_ticket(redis: Redis, ticket: str) -> None:
+    try:
+        await redis.delete(_ticket_key(ticket), _ticket_key(ticket) + ":tries")
+    except RedisError:
+        pass  # expires by itself
+
+
 # ── code ──────────────────────────────────────────────────────────────────────
 
 def _code_key(code: str) -> str:
@@ -200,8 +257,10 @@ async def exchange_code(
     ):
         raise grant
     user = await db.get(User, uuid.UUID(payload["user"]))
-    if user is None or not user.is_active:
+    if user is None or not user.is_active or not auth_service.client_accepts(client, user):
         raise grant
+    if await mfa_service.second_factor_required(db, user) and not {"otp", "rc"} & set(payload["amr"]):
+        raise grant  # a code issued without the required second factor is never exchanged
     try:
         claims = await auth_service.claims_for_sign_in(db, user=user)
     except auth_service.AuthenticationError as exc:

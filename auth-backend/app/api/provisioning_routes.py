@@ -28,6 +28,12 @@ class TenantIn(BaseModel):
     name: str = Field(max_length=255)
     status: Literal["active", "suspended", "closed"]
     version: int = Field(ge=1)
+    # None leaves the organisation's policy as it is.
+    require_second_factor: bool | None = None
+
+
+class RequirementIn(BaseModel):
+    required: bool
 
 
 class TenantOut(BaseModel):
@@ -36,6 +42,7 @@ class TenantOut(BaseModel):
     name: str | None
     status: str
     version: int
+    require_second_factor: bool = False
 
 
 class InviteIn(BaseModel):
@@ -75,7 +82,8 @@ def _refusal(exc: Exception) -> HTTPException:
 
 
 def _tenant_out(row) -> TenantOut:
-    return TenantOut(tenant_id=row.tenant_id, code=row.slug, name=row.name, status=row.status, version=row.source_version)
+    return TenantOut(tenant_id=row.tenant_id, code=row.slug, name=row.name, status=row.status, version=row.source_version,
+                     require_second_factor=row.require_second_factor)
 
 
 def _invitation_out(issued: provisioning.Issued) -> InvitationOut:
@@ -93,7 +101,7 @@ async def save_tenant_route(
     try:
         row = await provisioning.save_tenant(
             db, tenant_id=tenant_id, code=body.code, name=body.name, status=body.status, version=body.version,
-            caller=caller,
+            caller=caller, require_second_factor=body.require_second_factor,
         )
     except provisioning.ProvisioningError as exc:
         raise _refusal(exc) from exc
@@ -153,6 +161,19 @@ async def reset_second_factor_route(
     if user is None or user.tenant_id != tenant_id:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "no such account in this tenant")
     await mfa_service.reset_by_administrator(db, redis, user, actor_id=caller.id)
+
+
+@provisioning_router.put("/{tenant_id}/users/{user_id}/second-factor-required", status_code=status.HTTP_204_NO_CONTENT)
+async def second_factor_required_route(
+    tenant_id: uuid.UUID, user_id: uuid.UUID, body: RequirementIn,
+    caller: ServiceAccount = Depends(_require_provisioning), db: AsyncSession = Depends(get_db),
+) -> None:
+    try:
+        await provisioning.set_second_factor_required(
+            db, tenant_id=tenant_id, user_id=user_id, required=body.required, caller=caller,
+        )
+    except provisioning.ProvisioningError as exc:
+        raise _refusal(exc) from exc
 
 
 @invitation_router.post("/accept", status_code=status.HTTP_204_NO_CONTENT)

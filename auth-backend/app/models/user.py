@@ -25,7 +25,18 @@ from __future__ import annotations
 import uuid
 from datetime import datetime
 
-from sqlalchemy import DDL, BigInteger, Boolean, DateTime, Index, String, event, func, text
+from sqlalchemy import (
+    DDL,
+    BigInteger,
+    Boolean,
+    CheckConstraint,
+    DateTime,
+    Index,
+    String,
+    event,
+    func,
+    text,
+)
 from sqlalchemy.dialects.postgresql import UUID as PGUUID
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -49,6 +60,9 @@ def normalize_identifier(identifier: str) -> str:
 class User(Base):
     __tablename__ = "users"
     __table_args__ = (
+        # A platform administrator is a platform-level scope: it has no organisation, so it can never be an ordinary
+        # tenant account (owner decision 2026-12-06).
+        CheckConstraint("NOT is_platform_admin OR tenant_id IS NULL", name="ck_users_platform_admin_no_tenant"),
         # The login name: one per platform, whatever the organisation. Not (tenant_id, username).
         Index(
             "uq_users_username_normalized", "username_normalized", unique=True,
@@ -81,6 +95,13 @@ class User(Base):
     # NULL only for an invited account that has not set a password yet.
     hashed_password: Mapped[str | None] = mapped_column(String(255), nullable=True)
     is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    # Platform-level scope: signs in only through a platform client, token carries `adm` and no `tid`. Always needs a
+    # second factor. Created by scripts/create_platform_admin.py, never through the tenant APIs.
+    is_platform_admin: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default=text("false"))
+    # This account must use a second factor (set for first administrators; the tenant's policy can require it of all).
+    second_factor_required: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=text("false"),
+    )
     # Raised with every outgoing event about this account (outbox aggregate_version).
     version: Mapped[int] = mapped_column(BigInteger, nullable=False, default=1, server_default=text("1"))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())

@@ -20,9 +20,11 @@ from app.api.deps import get_db, get_redis
 from app.core.config import settings
 from app.core.mfa_keys import SecondFactorUnavailable
 from app.core.rate_limit import RateLimitExceeded, check_rate_limit
+from app.core.security import verify_password_constant_time_async
 from app.core.session_revocation import revoke_session
 from app.models.session import AuthSession
-from app.services import auth_service, oidc_service, records, session_service
+from app.models.user import User
+from app.services import auth_service, mfa_service, oidc_service, records, session_service
 
 logger = structlog.get_logger(__name__)
 oauth_router = APIRouter(tags=["oauth"])
@@ -157,12 +159,20 @@ async def sign_in(
                                    username=username), 429, form_target=target)
     try:
         verified = await auth_service.verify_password(db, redis, identifier=username, password=password)
+        if not auth_service.client_accepts(client, verified.user):
+            raise auth_service.AuthenticationError("This account does not sign in here")
         await auth_service.stop_for_second_factor(db, redis, user=verified.user, requested_tenant_id=None)
         await db.commit()  # keeps a re-hashed password
         await auth_service.clear_failures(redis, verified.failure_key)
         return await _finish(redis, db, txn, user=verified.user, amr=["pwd"], claims=verified.claims, bound=None)
     except auth_service.SecondFactorRequired as exc:
         return _page(pages.second_factor(txn.id, exc.challenge, client.name), form_target=target)
+    except auth_service.SecondFactorEnrolmentRequired:
+        await auth_service.clear_failures(redis, verified.failure_key)
+        enrolment = await mfa_service.begin_totp_signed_in(db, verified.user)
+        ticket = await oidc_service.start_ticket(redis, txn, verified.user)
+        return _page(pages.enrol(txn.id, ticket, client.name, enrolment.secret, enrolment.otpauth_uri),
+                     form_target=target)
     except auth_service.AccountLoginThrottledError:
         return _page(pages.sign_in(txn.id, client.name, error="Too many attempts. Wait and try again.",
                                    username=username), 429, form_target=target)
@@ -216,6 +226,15 @@ def _token_error(code: str, description: str, status_code: int = 400) -> JSONRes
     )
 
 
+async def _authenticate_client(db: AsyncSession, client_id: str, secret: str) -> None:
+    """A confidential client (a portal's own server) must present its secret; a public one is held to PKCE alone."""
+    client = await oidc_service.get_client(db, client_id)
+    if client is None:
+        raise oidc_service.OidcError("invalid_client", "unknown client")
+    if client.secret_hash is not None and not await verify_password_constant_time_async(secret, client.secret_hash):
+        raise oidc_service.OidcError("invalid_client", "client authentication failed")
+
+
 @oauth_router.post("/oauth/token")
 async def token(
     request: Request, db: AsyncSession = Depends(get_db), redis: Redis = Depends(get_redis),
@@ -225,6 +244,7 @@ async def token(
     form = await _form(request)
     grant, client_id = form.get("grant_type"), form.get("client_id", "")
     try:
+        await _authenticate_client(db, client_id, form.get("client_secret", ""))
         if grant == "authorization_code":
             body = await oidc_service.exchange_code(
                 db, redis, client_id=client_id, code=form.get("code", ""), redirect_uri=form.get("redirect_uri", ""),
@@ -281,3 +301,59 @@ async def logout(
             _with_query(post_logout_redirect_uri, state=state), status_code=303, headers=_headers(),
         )
     return _page(pages.message("Signed out", "You have been signed out."))
+
+
+@oauth_router.post("/oauth/authorize/enrol")
+async def enrol(
+    request: Request, db: AsyncSession = Depends(get_db), redis: Redis = Depends(get_redis),
+) -> Response:
+    """Turns on the second factor an account must have, then shows its recovery codes once."""
+    form = await _form(request)
+    try:
+        txn = await _transaction(request, redis, form)
+        client = await oidc_service.get_client(db, txn.client_id) if txn is not None else None
+        if txn is None or client is None:
+            return _page(pages.message("Sign-in expired", _EXPIRED), 400)
+        ticket, target = form.get("ticket", ""), _origin(txn.redirect_uri)
+        if not await _throttle(redis, request, "login-factor"):
+            return _page(pages.message("Try again later", "Too many attempts."), 429)
+        user_id = await oidc_service.load_ticket(redis, ticket, txn, stage="pending", count_try=True)
+        user = await db.get(User, user_id) if user_id is not None else None
+        if user is None or not user.is_active:
+            return _page(pages.message("Sign-in expired", _EXPIRED), 400)
+        pending = await mfa_service.pending_enrolment(db, user)
+        if pending is None:
+            return _page(pages.message("Sign-in expired", _EXPIRED), 400)
+        try:
+            codes = await mfa_service.confirm_totp(db, user, factor_id=pending.factor_id, code=form.get("code", ""))
+        except mfa_service.WrongCode:
+            return _page(pages.enrol(txn.id, ticket, client.name, pending.secret, pending.otpauth_uri,
+                                     error="That code is not valid."), 401, form_target=target)
+        await oidc_service.advance_ticket(redis, ticket)
+        return _page(pages.recovery_codes(txn.id, ticket, client.name, codes), form_target=target)
+    except (SecondFactorUnavailable, oidc_service.OidcUnavailable):
+        return _page(pages.message("Try again later", "Sign-in is not available right now."), 503)
+
+
+@oauth_router.post("/oauth/authorize/enrolled")
+async def enrolled(
+    request: Request, db: AsyncSession = Depends(get_db), redis: Redis = Depends(get_redis),
+) -> Response:
+    """The person has saved the recovery codes: the sign-in continues, with the second factor on its record."""
+    form = await _form(request)
+    try:
+        txn = await _transaction(request, redis, form)
+        if txn is None:
+            return _page(pages.message("Sign-in expired", _EXPIRED), 400)
+        ticket = form.get("ticket", "")
+        user_id = await oidc_service.load_ticket(redis, ticket, txn, stage="confirmed", count_try=False)
+        user = await db.get(User, user_id) if user_id is not None else None
+        if user is None or not user.is_active:
+            return _page(pages.message("Sign-in expired", _EXPIRED), 400)
+        claims = await auth_service.claims_for_sign_in(db, user=user)
+        await oidc_service.use_ticket(redis, ticket)
+        return await _finish(redis, db, txn, user=user, amr=["pwd", "otp"], claims=claims, bound=None)
+    except auth_service.AuthenticationError:
+        return _page(pages.message("Cannot sign in", _FAILED), 403)
+    except oidc_service.OidcUnavailable:
+        return _page(pages.message("Try again later", "Sign-in is not available right now."), 503)

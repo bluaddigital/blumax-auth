@@ -149,9 +149,53 @@ async def _changed(db: AsyncSession, user: User, event: str, **record) -> None:
     await records.account_event(db, "account.second_factor_changed", user.id)
 
 
+async def second_factor_required(db: AsyncSession, user: User) -> bool:
+    """Must this account use a second factor? A platform administrator always; otherwise when the account is flagged
+    (first administrators are) or its organisation requires it of everyone."""
+    if user.is_platform_admin or user.second_factor_required:
+        return True
+    if user.tenant_id is None:
+        return False
+    required = (
+        await db.execute(
+            select(TenantNamespace.require_second_factor).where(TenantNamespace.tenant_id == user.tenant_id)
+        )
+    ).scalar_one_or_none()
+    return bool(required)
+
+
 async def begin_totp(db: AsyncSession, user: User, *, current_password: str, label: str) -> Enrolment:
     mfa_keys.keys()  # refuse before doing anything if no key is configured
     await _require_password(db, user, current_password)
+    return await _begin_totp(db, user, label)
+
+
+async def begin_totp_signed_in(db: AsyncSession, user: User, *, label: str = "") -> Enrolment:
+    """Starts the set-up for an account whose password was verified a moment ago by the sign-in itself (the sign-in
+    page that must enrol a required second factor). Not for any other caller."""
+    mfa_keys.keys()
+    return await _begin_totp(db, user, label)
+
+
+async def pending_enrolment(db: AsyncSession, user: User) -> Enrolment | None:
+    """The set-up begun and not yet confirmed, shown again after a wrong code."""
+    factor = (
+        await db.execute(
+            select(MfaFactor).where(
+                MfaFactor.user_id == user.id, MfaFactor.confirmed_at.is_(None), MfaFactor.revoked_at.is_(None),
+            ).order_by(MfaFactor.created_at.desc()).limit(1)
+        )
+    ).scalar_one_or_none()
+    if factor is None:
+        return None
+    secret = mfa_keys.decrypt(factor.secret_encrypted, factor.key_id)
+    uri = pyotp.TOTP(secret, interval=_STEP_SECONDS).provisioning_uri(
+        name=user.identifier, issuer_name=settings.TOTP_ISSUER_NAME,
+    )
+    return Enrolment(factor_id=factor.id, secret=secret, otpauth_uri=uri)
+
+
+async def _begin_totp(db: AsyncSession, user: User, label: str) -> Enrolment:
     if await has_second_factor(db, user.id):
         raise SecondFactorConflict("an authenticator app is already set up; remove it first")
     await db.execute(delete(MfaFactor).where(MfaFactor.user_id == user.id, MfaFactor.confirmed_at.is_(None)))
@@ -206,8 +250,11 @@ async def _revoke_all(db: AsyncSession, user_id: uuid.UUID) -> int:
 
 
 async def remove(db: AsyncSession, user: User, *, current_password: str, code: str) -> None:
-    """The person's own removal: password and a current code (or a recovery code)."""
+    """The person's own removal: password and a current code (or a recovery code). Refused where the account (or its
+    organisation) requires a second factor: only an administrator's reset removes that one."""
     await _require_password(db, user, current_password)
+    if await second_factor_required(db, user):
+        raise SecondFactorConflict("a second factor is required for this account and cannot be removed")
     if not (await check_totp(db, user.id, code) or await use_recovery_code(db, user.id, code)):
         await _refuse_code(db, user)
     await _revoke_all(db, user.id)

@@ -230,7 +230,7 @@ def create_access_token(
     role: str | None = None, archetype: str | None = None,
     facility_ids: list[uuid.UUID] | None = None,
     session_id: uuid.UUID | None = None, auth_time: datetime | None = None, amr: list[str] | None = None,
-    audience: str | None = None, thin: bool = False,
+    audience: str | None = None, thin: bool = False, platform_admin: bool = False,
 ) -> tuple[str, str]:
     """Returns (token, jti). Tenant/role/facility claims are embedded only
     when `tenant_id` is given -- see TokenClaims' own docstring."""
@@ -249,6 +249,8 @@ def create_access_token(
     body = claims.to_dict()
     if audience is not None:
         body["aud"] = [settings.JWT_AUDIENCE, audience]  # the product's own audience next to the platform-wide one
+    if platform_admin:
+        body["adm"] = True  # the platform-level scope; the token has no `tid`
     if thin:
         # Product sign-in (OpenID): who, which organisation, which sign-in. Roles and facilities stay with the products.
         for key in ("tsl", "rol", "arc", "fac"):

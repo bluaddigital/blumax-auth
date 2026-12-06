@@ -55,7 +55,7 @@ async def mint_code_on_behalf(
         # nothing about which identities exist to a caller probing ids.
         raise SsoError("User not found or inactive")
 
-    if await mfa_service.has_second_factor(db, user.id):
+    if await mfa_service.has_second_factor(db, user.id) or await mfa_service.second_factor_required(db, user):
         # A service vouching for someone would walk round their second factor.
         raise SsoError("User signs in with a second factor")
 
