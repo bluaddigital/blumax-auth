@@ -26,6 +26,13 @@ class TokenResponse(BaseModel):
     token_type: str = "bearer"
 
 
+class SecondFactorRequest(BaseModel):
+    challenge: str
+    # One of the two.
+    code: str | None = None
+    recovery_code: str | None = None
+
+
 class RefreshRequest(BaseModel):
     refresh_token: str
     # The tenant binding is preserved across a refresh -- see Core's own
@@ -43,7 +50,7 @@ class LogoutRequest(BaseModel):
 class MeResponse(BaseModel):
     sub: str
     iss: str
-    aud: str
+    aud: str | list[str]  # a list for product tokens (platform audience + the product's own)
     type: str
     # Added Phase 4I-1 (Superadmin frontend integration): the identifier
     # this identity originally logged in with (email or username,

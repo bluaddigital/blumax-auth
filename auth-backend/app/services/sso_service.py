@@ -10,12 +10,11 @@ from redis.asyncio import Redis
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
-from app.core.security import create_access_token, create_refresh_token
+from app.core.security import create_access_token
 from app.core.sso_code import mint_code, consume_code
-from app.models.refresh_token import RefreshToken
 from app.models.service_account import ServiceAccount
 from app.models.user import User
-from datetime import UTC, datetime, timedelta
+from app.services import auth_service, mfa_service
 
 logger = structlog.get_logger(__name__)
 
@@ -55,6 +54,10 @@ async def mint_code_on_behalf(
         # Same generic failure as every other SSO rejection -- confirms
         # nothing about which identities exist to a caller probing ids.
         raise SsoError("User not found or inactive")
+
+    if await mfa_service.has_second_factor(db, user.id) or await mfa_service.second_factor_required(db, user):
+        # A service vouching for someone would walk round their second factor.
+        raise SsoError("User signs in with a second factor")
 
     code = await mint_code(
         redis, user_id=target_user_id, destination_app=destination_app, issued_by=caller.name,
@@ -106,11 +109,6 @@ async def consume_code_public(
     if user is None or not user.is_active:
         raise SsoError("Invalid or expired code")
 
-    access_token, _ = create_access_token(user_id=user.id)
-    refresh_row = RefreshToken(user_id=user.id, expires_at=datetime.now(UTC) + timedelta(days=settings.REFRESH_TOKEN_EXPIRE_DAYS))
-    db.add(refresh_row)
-    await db.flush()
-    refresh_token = create_refresh_token(user_id=user.id, token_id=refresh_row.id)
-    await db.commit()
+    pair = await auth_service.issue_session(db, user=user, claims=None, amr=["sso"], event_type="sign_in_sso")
     logger.info("sso.consume.success", destination_app=payload.destination_app)
-    return access_token, refresh_token
+    return pair
