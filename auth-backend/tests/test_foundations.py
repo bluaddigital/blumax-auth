@@ -116,7 +116,8 @@ async def test_first_administrator_of_a_new_tenant_can_be_created_and_sign_in(cl
 
     assert (await _login(client, "ravi", APOLLO_PW, "apollo")).status_code == 401  # no password yet
     assert (await _accept(client, invited.json()["invitation_token"], APOLLO_PW)).status_code == 204
-    signed_in = await _login(client, "Ravi", APOLLO_PW, "apollo")
+    assert (await _login(client, "ravi@example.test", APOLLO_PW)).status_code == 401  # the e-mail is not a login name
+    signed_in = await _login(client, " Ravi.Apollo ", APOLLO_PW)  # no organisation named: the account carries it
     assert signed_in.status_code == 200, signed_in.text
     claims = jwt.get_unverified_claims(signed_in.json()["access_token"])
     assert (claims["sub"], claims["tid"]) == (user_id, str(APOLLO))
