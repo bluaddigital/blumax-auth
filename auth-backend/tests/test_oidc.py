@@ -422,3 +422,35 @@ async def test_the_client_script_can_disable_a_client_and_rotate_its_secret(clie
     await run(argparse.Namespace(command="rotate-secret", client_id="doctor-portal"))
     await db_session.refresh(product)
     assert product.secret_hash != "x"
+
+
+async def test_a_registered_products_browser_may_use_the_public_oidc_endpoints_and_nobody_else(client, product, db_session):
+    from app.core import oidc_cors
+
+    oidc_cors.clear_cache()
+    product_origin = "https://doctor.example.test"
+    for path in ("/.well-known/openid-configuration", "/.well-known/jwks.json"):
+        ok = await client.get(path, headers={"Origin": product_origin})
+        assert ok.headers["access-control-allow-origin"] == product_origin and "Origin" in ok.headers["vary"]
+        other = await client.get(path, headers={"Origin": "https://evil.example.test"})
+        assert other.status_code == 200 and "access-control-allow-origin" not in other.headers
+        assert "access-control-allow-origin" not in (await client.get(path)).headers
+    preflight = {"Access-Control-Request-Method": "POST", "Access-Control-Request-Headers": "content-type"}
+    ok = await client.options("/oauth/token", headers={"Origin": product_origin, **preflight})
+    assert ok.status_code == 204 and ok.headers["access-control-allow-origin"] == product_origin
+    assert "access-control-allow-credentials" not in ok.headers
+    bad = await client.options("/oauth/token", headers={"Origin": "https://evil.example.test", **preflight})
+    assert bad.status_code != 204 and "access-control-allow-origin" not in bad.headers
+    # the answer to the real POST carries the header too, so the browser lets the page read the tokens
+    post = await client.post("/oauth/token", headers={"Origin": product_origin}, content="grant_type=nope",
+                             )
+    assert post.headers["access-control-allow-origin"] == product_origin
+    # only the three public endpoints: the sign-in API and the session list stay closed to a product's origin
+    closed = await client.options("/auth/login", headers={"Origin": product_origin, **preflight})
+    assert "access-control-allow-origin" not in closed.headers
+    # a disabled product's origin stops working (after the short cache)
+    product.status = "disabled"
+    await db_session.commit()
+    oidc_cors.clear_cache()
+    gone = await client.get("/.well-known/jwks.json", headers={"Origin": product_origin})
+    assert "access-control-allow-origin" not in gone.headers
