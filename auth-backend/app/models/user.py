@@ -92,6 +92,9 @@ class User(Base):
     # lower(btrim(username)), set by the database (trigger users_username_normalized), so no code version can leave it
     # out of step -- the platform-wide uniqueness key.
     username_normalized: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    # When the person proved they control `identifier` (by the code sent to it, or by accepting an invitation sent to
+    # it). Password recovery is sent only to a verified address; NULL = never verified.
+    email_verified_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     # NULL only for an invited account that has not set a password yet.
     hashed_password: Mapped[str | None] = mapped_column(String(255), nullable=True)
     is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)

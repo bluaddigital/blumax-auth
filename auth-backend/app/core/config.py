@@ -168,6 +168,26 @@ class Settings(BaseSettings):
     # receive and act on a reset link/code, short enough to bound exposure
     # if it leaks before use.
     PASSWORD_RESET_TTL_SECONDS: int = 15 * 60
+    # The code that proves control of an account's e-mail address; longer than a reset code because the person may
+    # open the message later, and it only turns on recovery for that address.
+    EMAIL_VERIFICATION_TTL_SECONDS: int = 24 * 60 * 60
+    # Where the message sends the person: "{code}" is replaced by the one-time code. Empty = the message carries the
+    # code only. Never put a code in a URL that a proxy logs unless this page is served by Auth itself.
+    PASSWORD_RESET_URL_TEMPLATE: str = ""
+    EMAIL_VERIFICATION_URL_TEMPLATE: str = ""
+    # --- Outgoing e-mail (recovery and verification messages) -------------------------------------------------
+    # "none": nothing is sent (a code is then never minted, so nothing is left unusable); "smtp": a real server
+    # (staging: a mail catcher; production: the provider chosen by the owner); "memory": tests only.
+    MAIL_PROVIDER: Literal["none", "smtp", "memory"] = "none"
+    MAIL_FROM: str = ""
+    MAIL_SMTP_HOST: str = ""
+    MAIL_SMTP_PORT: int = 587
+    MAIL_SMTP_USERNAME: str = ""
+    MAIL_SMTP_PASSWORD: str = ""
+    MAIL_SMTP_PASSWORD_FILE: str = ""
+    MAIL_SMTP_STARTTLS: bool = True
+    MAIL_SMTP_SSL: bool = False
+    MAIL_SMTP_TIMEOUT_SECONDS: float = 10.0
     PASSWORD_MIN_LENGTH: int = 8
     # New passwords of tenant accounts (and of older global ones once PASSWORD_STRICT_FOR_GLOBAL is on) need this
     # many characters unless the account has a second factor; see app/core/password_rules.py.

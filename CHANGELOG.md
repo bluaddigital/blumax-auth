@@ -2,6 +2,26 @@
 
 Started with 0.5.2; earlier releases are described in their tag commits (`git log v0.5.1`).
 
+## auth-backend: password recovery by verified e-mail (unreleased)
+
+Service only. Contains migration `015` (one nullable column `users.email_verified_at`; older code ignores it).
+**Rolling back drops it: every account becomes unverified.** After this migration, recovery by e-mail reaches nobody
+until accounts verify their address, so verify before relying on it.
+
+- **Recovery is sent by e-mail, to a verified address only.** `POST /auth/password-reset/request` starts from the
+  username, finds that one account, and (only if its address is verified and a mail provider is configured) mints a code and
+  sends it. The answer is the same for every case, and the message is sent after the response, so neither the content
+  nor the timing shows whether an account exists. Two accounts that share an address are separate: a code names one.
+  An unverified account, or a server with no provider, gets **no code at all**.
+- **Only a hash of the code is stored** (Redis key = SHA-256 of the code; single use; 15 minutes). The code is never in
+  an API response in production; outside production it is returned only to a caller holding the developer-tooling key.
+- **Proving control of the address:** `POST /auth/email/verification` (signed in) sends a one-time code (24 hours);
+  `POST /auth/email/verification/confirm` takes it. Accepting an invitation also verifies the address it was sent to.
+- **Mail provider is configuration:** `MAIL_PROVIDER` = `none` (default: nothing sent), `smtp` (`MAIL_FROM`,
+  `MAIL_SMTP_HOST/PORT/USERNAME`, password in `MAIL_SMTP_PASSWORD_FILE`, STARTTLS or SSL) or `memory` (tests; refused in
+  production). Staging uses a mail catcher; the production provider is the owner's choice. Message bodies are never logged.
+- Existing accounts (e.g. the 444 copied from Core) are **unverified** until the person verifies or accepts an invitation.
+
 ## auth-backend: platform administrators, second-factor policy, server-side clients (unreleased)
 
 Service only. Contains migration `014` (adds columns with defaults; older code runs unchanged). **Rolling back drops the

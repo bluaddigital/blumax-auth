@@ -19,3 +19,7 @@ class PasswordResetRequest(BaseModel):
 class PasswordResetConfirmRequest(BaseModel):
     reset_code: str
     new_password: str
+
+
+class EmailVerificationConfirmRequest(BaseModel):
+    code: str
