@@ -2,6 +2,28 @@
 
 Started with 0.5.2; earlier releases are described in their tag commits (`git log v0.5.1`).
 
+## auth-backend: OpenID Connect sign-in for the products (unreleased)
+
+Service only. Contains migration `013` (adds a table and one nullable column; older code runs unchanged). Nothing uses
+it until a product is registered with `scripts/provision_oauth_client.py`.
+
+- **Fixed product addresses, one central sign-in.** A product (doctor, admin, pharmacy, labs, ...) is an OpenID client.
+  `GET /.well-known/openid-configuration`, `GET /oauth/authorize` (authorization code with **PKCE S256 required**,
+  redirect address matched exactly, Auth's own username + password page and second-factor page), `POST /oauth/token`
+  (`authorization_code`, `refresh_token`), `GET /oauth/logout` (needs an `id_token` issued here).
+- **The browser never says which organisation.** Auth finds the account by username, the account carries its one
+  organisation, and the token's `tid` comes from it. The e-mail is not a login name.
+- **Tokens for a product:** access token `aud = [platform audience, the product's audience]`, claims `sub` (account
+  id), `tid`, `sid`, `auth_time`, `amr`, 15 minutes; **no role, facility or tenant-name claims** (products own roles).
+  An `id_token` (5 minutes, `aud` = the client, never accepted as an access token). The session belongs to its client:
+  a refresh token works only for that client, a disabled client stops refreshing at once, and a refreshed token keeps
+  its audience.
+- Pages: no script, nothing from outside, `no-store`, `frame-ancestors 'none'`; the sign-in belongs to the browser that
+  opened it (cookie) and is used up by a successful sign-in.
+- `GET /auth/me` accepts a token whose audience is a list (it failed with one).
+- Not in this release: single sign-on across products (each product asks for the password once), back-channel logout
+  calls to products, passkeys, a "second factor required" policy, per-product consent screens.
+
 ## auth-backend: session id in tokens, outgoing events (unreleased)
 
 Service only; no migration.

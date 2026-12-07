@@ -185,6 +185,10 @@ class Settings(BaseSettings):
     # Second factor: file with the encryption key(s) for authenticator-app secrets. Empty = nobody can set one up.
     MFA_SECRET_KEY_FILE: str = ""
     MFA_CHALLENGE_TTL_SECONDS: int = 300
+    # OpenID Connect sign-in for the products (the page a browser sits on, the code it returns, the id_token's life).
+    OIDC_TRANSACTION_TTL_SECONDS: int = 600
+    OIDC_CODE_TTL_SECONDS: int = 60
+    OIDC_ID_TOKEN_TTL_SECONDS: int = 300
     MFA_CHALLENGE_MAX_ATTEMPTS: int = 5
     TOTP_ISSUER_NAME: str = "BluMax"
     # An administrator's deactivation and password reset (/admin/identities) end the user's access tokens through the Redis
@@ -253,7 +257,7 @@ class Settings(BaseSettings):
         return value
 
     @model_validator(mode="after")
-    def _no_dev_service_keys_in_production(self) -> "Settings":
+    def _no_dev_service_keys_in_production(self) -> Settings:
         """Production refuses to start with a missing, short or development value for the keys Core uses to push users
         and to mint tokens (identity audit 28 Nov: staging ran with these defaults). The values are never echoed."""
         if str(self.ENVIRONMENT).strip().lower() != "production":

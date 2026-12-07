@@ -50,7 +50,7 @@ class LogoutRequest(BaseModel):
 class MeResponse(BaseModel):
     sub: str
     iss: str
-    aud: str
+    aud: str | list[str]  # a list for product tokens (platform audience + the product's own)
     type: str
     # Added Phase 4I-1 (Superadmin frontend integration): the identifier
     # this identity originally logged in with (email or username,

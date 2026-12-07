@@ -11,6 +11,7 @@ import hashlib
 import json
 import secrets
 import uuid
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 
 import structlog
@@ -30,6 +31,7 @@ from app.core.security import (
     verify_password_constant_time_async,
 )
 from app.core.session_revocation import is_session_revoked, revoke_session, revoke_user_sessions
+from app.models.oauth_client import OAuthClient
 from app.models.refresh_token import RefreshToken
 from app.models.session import AuthSession
 from app.models.tenant_membership import TenantMembership
@@ -244,12 +246,12 @@ async def _stop_for_second_factor(
     raise SecondFactorRequired(challenge)
 
 
-async def complete_second_factor(
+async def verify_second_factor(
     db: AsyncSession, redis: Redis, *, challenge: str, code: str | None = None, recovery_code: str | None = None,
-    user_agent: str | None = None, ip_address: str | None = None,
-) -> tuple[str, str]:
-    """Finishes a sign-in with an authenticator code or a recovery code. A challenge allows a few tries and succeeds
-    once; wrong codes also count against the account, whatever the challenge."""
+) -> tuple[User, dict | None, list[str], uuid.UUID | None]:
+    """Checks an authenticator code or a recovery code against a half-finished sign-in and returns (account, claims,
+    amr, bound tenant) without issuing anything. A challenge allows a few tries and succeeds once; wrong codes also
+    count against the account, whatever the challenge."""
     key = _challenge_key(challenge)
     try:
         raw = await redis.get(key)
@@ -286,9 +288,19 @@ async def complete_second_factor(
     claims = await _claims_or_refusal(db, user=user, identifier=user.identifier, requested_tenant_id=requested)
     await _clear_account_failures(redis, failure_key)
     await _clear_account_failures(redis, _account_failure_key(bound, user.identifier, user))
+    return user, claims, ["pwd", method], bound
+
+
+async def complete_second_factor(
+    db: AsyncSession, redis: Redis, *, challenge: str, code: str | None = None, recovery_code: str | None = None,
+    user_agent: str | None = None, ip_address: str | None = None,
+) -> tuple[str, str]:
+    """Finishes a sign-in with an authenticator code or a recovery code."""
+    user, claims, amr, bound = await verify_second_factor(
+        db, redis, challenge=challenge, code=code, recovery_code=recovery_code,
+    )
     return await issue_session(
-        db, user=user, claims=claims, amr=["pwd", method], user_agent=user_agent, ip_address=ip_address,
-        bound_tenant_id=bound,
+        db, user=user, claims=claims, amr=amr, user_agent=user_agent, ip_address=ip_address, bound_tenant_id=bound,
     )
 
 
@@ -304,25 +316,37 @@ async def _claims_or_refusal(
         raise
 
 
-async def login(
-    db: AsyncSession, *, identifier: str, password: str,
-    tenant_id: uuid.UUID | None = None, tenant: str | None = None,
-    user_agent: str | None = None, ip_address: str | None = None,
-    redis: Redis | None = None,
-) -> tuple[str, str]:
-    """The account is found by its login name alone (see login_user_stmt). `tenant` (hospital code / tenant slug,
-    or tenant UUID) never selects an account; it is only a check, honoured with TENANT_SCOPED_IDENTITY_MODE=on: an
-    account of an organisation signs in only if the code names ITS organisation, and a legacy global account is
-    bound to the named tenant through its active membership (so an older hospital page that sends its code does not
-    lock out staff not yet moved). Without it the account's own tenant applies. Transitional: it goes with the
-    legacy global accounts."""
-    if tenant is not None and tenant.strip() and settings.tenant_scoped_identity_enabled:
-        return await _login_in_tenant(
-            db, identifier=identifier, password=password, tenant=tenant,
-            requested_tenant_id=tenant_id, user_agent=user_agent, ip_address=ip_address,
-            redis=redis,
-        )
+@dataclass(frozen=True)
+class Verified:
+    """An account whose password was right and which may sign in: the claims for its token and the throttle key to
+    clear once the whole sign-in has succeeded."""
 
+    user: User
+    claims: dict | None
+    failure_key: str
+
+
+async def claims_for_sign_in(db: AsyncSession, *, user: User) -> dict | None:
+    """The claims for a sign-in of this account, re-checked against the live account and organisation."""
+    return await _claims_for_user(db, user=user, requested_tenant_id=None)
+
+
+async def stop_for_second_factor(
+    db: AsyncSession, redis: Redis | None, *, user: User, requested_tenant_id: uuid.UUID | None,
+) -> None:
+    await _stop_for_second_factor(db, redis, user=user, requested_tenant_id=requested_tenant_id)
+
+
+async def clear_failures(redis: Redis | None, key: str) -> None:
+    await _clear_account_failures(redis, key)
+
+
+async def verify_password(
+    db: AsyncSession, redis: Redis | None, *, identifier: str, password: str, tenant_id: uuid.UUID | None = None,
+) -> Verified:
+    """The password half of a sign-in by login name (see login_user_stmt). Counts failures and refuses a throttled,
+    unknown, wrong-password, disabled or unavailable-organisation account with one exception family. A re-hashed
+    password is saved by the commit that follows."""
     user = (await db.execute(login_user_stmt(identifier))).scalar_one_or_none()
     failure_key = _account_failure_key(None, identifier, user)
     if await _account_failures(redis, failure_key) >= settings.LOGIN_ACCOUNT_FAILURE_LIMIT:
@@ -346,10 +370,33 @@ async def login(
 
     membership_claims = await _claims_or_refusal(db, user=user, identifier=identifier, requested_tenant_id=tenant_id)
     await _upgrade_hash(user, password)
+    return Verified(user=user, claims=membership_claims, failure_key=failure_key)
+
+
+async def login(
+    db: AsyncSession, *, identifier: str, password: str,
+    tenant_id: uuid.UUID | None = None, tenant: str | None = None,
+    user_agent: str | None = None, ip_address: str | None = None,
+    redis: Redis | None = None,
+) -> tuple[str, str]:
+    """The account is found by its login name alone (see login_user_stmt). `tenant` (hospital code / tenant slug,
+    or tenant UUID) never selects an account; it is only a check, honoured with TENANT_SCOPED_IDENTITY_MODE=on: an
+    account of an organisation signs in only if the code names ITS organisation, and a legacy global account is
+    bound to the named tenant through its active membership (so an older hospital page that sends its code does not
+    lock out staff not yet moved). Without it the account's own tenant applies. Transitional: it goes with the
+    legacy global accounts."""
+    if tenant is not None and tenant.strip() and settings.tenant_scoped_identity_enabled:
+        return await _login_in_tenant(
+            db, identifier=identifier, password=password, tenant=tenant,
+            requested_tenant_id=tenant_id, user_agent=user_agent, ip_address=ip_address,
+            redis=redis,
+        )
+    verified = await verify_password(db, redis, identifier=identifier, password=password, tenant_id=tenant_id)
+    user = verified.user
     await _stop_for_second_factor(db, redis, user=user, requested_tenant_id=tenant_id)
-    await _clear_account_failures(redis, failure_key)
+    await _clear_account_failures(redis, verified.failure_key)
     pair = await issue_session(
-        db, user=user, claims=membership_claims, amr=["pwd"], user_agent=user_agent, ip_address=ip_address,
+        db, user=user, claims=verified.claims, amr=["pwd"], user_agent=user_agent, ip_address=ip_address,
         tenant_id=tenant_id,
     )
     logger.info("login.success", user_id=str(user.id), tenant_id=str(tenant_id) if tenant_id else None)
@@ -364,14 +411,20 @@ async def issue_session(
     db: AsyncSession, *, user: User, claims: dict | None, amr: list[str],
     user_agent: str | None = None, ip_address: str | None = None,
     bound_tenant_id: uuid.UUID | None = None, tenant_id: uuid.UUID | None = None,
-    event_type: str = "sign_in",
-) -> tuple[str, str]:
+    event_type: str = "sign_in", client: OAuthClient | None = None, auth_time: datetime | None = None,
+    with_session: bool = False,
+):
     """A new session with its first token pair and its security record, committed. The caller has already decided
-    that this account may sign in."""
+    that this account may sign in. For a product (OpenID client) the session belongs to that client and the access
+    token carries its audience and no roles. Returns (access, refresh), plus the session when asked."""
     session = await session_service.start(
-        db, user_id=user.id, amr=amr, ip_address=ip_address, user_agent=user_agent,
+        db, user_id=user.id, amr=amr, auth_time=auth_time, ip_address=ip_address, user_agent=user_agent,
+        client_id=client.client_id if client is not None else None,
     )
-    access_token, _ = create_access_token(user_id=user.id, **_session_claims(session), **(claims or {}))
+    access_token, _ = create_access_token(
+        user_id=user.id, **_session_claims(session), **(claims or {}),
+        audience=client.audience if client is not None else None, thin=client is not None,
+    )
     refresh_row = RefreshToken(
         user_id=user.id, session_id=session.id,
         expires_at=min(datetime.now(UTC) + _refresh_lifetime(), session.absolute_expires_at),
@@ -387,6 +440,8 @@ async def issue_session(
         session_id=session.id, ip_address=session.ip_address, user_agent=session.user_agent,
     )
     await db.commit()
+    if with_session:
+        return access_token, refresh_token, session
     return access_token, refresh_token
 
 
@@ -556,7 +611,9 @@ def _refresh_lifetime() -> timedelta:
 
 async def refresh(
     db: AsyncSession, *, refresh_token: str, tenant_id: uuid.UUID | None = None, redis: Redis | None = None,
+    client_id: str | None = None,
 ) -> tuple[str, str]:
+    """`client_id` (the OpenID token endpoint): the token must belong to a session made for that client."""
     try:
         claims = decode_token(refresh_token, expected_type="refresh")
     except InvalidToken as exc:
@@ -681,6 +738,15 @@ async def refresh(
             ip_address=row.ip_address, user_agent=row.user_agent,
         )
         row.session_id = session.id
+    client = None
+    if session.client_id is not None:
+        client = await db.get(OAuthClient, session.client_id)
+        if client is None or client.status != "active":
+            logger.info("refresh.failed", reason="client_disabled", jti=str(token_id))
+            raise AuthenticationError("Invalid refresh token")
+    if client_id is not None and session.client_id != client_id:
+        logger.warning("refresh.failed", reason="client_mismatch", jti=str(token_id))
+        raise AuthenticationError("Invalid refresh token")
     if session.absolute_expires_at <= now:
         await session_service.end(db, session.id, "expired")
         await db.commit()
@@ -708,6 +774,7 @@ async def refresh(
     )
     new_access_token, _ = create_access_token(
         user_id=row.user_id, **_session_claims(session), **(membership_claims or {}),
+        audience=client.audience if client is not None else None, thin=client is not None,
     )
     new_refresh_token = create_refresh_token(
         user_id=row.user_id, token_id=new_row.id, bound_tenant_id=bound_tenant_id,
