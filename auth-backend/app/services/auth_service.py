@@ -27,10 +27,11 @@ from app.core.security import (
 )
 from app.core.session_revocation import is_session_revoked, revoke_user_sessions
 from app.models.refresh_token import RefreshToken
+from app.models.session import AuthSession
 from app.models.tenant_membership import TenantMembership
 from app.models.tenant_namespace import TenantNamespace, normalize_slug
 from app.models.user import User, normalize_identifier
-from app.services import refresh_replay
+from app.services import records, refresh_replay, session_service
 
 logger = structlog.get_logger(__name__)
 
@@ -156,8 +157,22 @@ async def _claims_for_user(
     db: AsyncSession, *, user: User, requested_tenant_id: uuid.UUID | None,
 ) -> dict | None:
     if user.tenant_id is not None:
-        return await _tenant_scoped_claims(db, user=user, requested_tenant_id=requested_tenant_id)
-    return await _resolve_membership_claims(db, user_id=user.id, requested_tenant_id=requested_tenant_id)
+        claims = await _tenant_scoped_claims(db, user=user, requested_tenant_id=requested_tenant_id)
+    else:
+        claims = await _resolve_membership_claims(db, user_id=user.id, requested_tenant_id=requested_tenant_id)
+    if claims is not None:
+        await require_open_tenant(db, claims["tenant_id"])
+    return claims
+
+
+async def require_open_tenant(db: AsyncSession, tenant_id: uuid.UUID) -> None:
+    """Refuses a suspended or closed tenant. A tenant the directory does not list is not restricted: Superadmin
+    does not provision every existing tenant yet."""
+    status = (
+        await db.execute(select(TenantNamespace.status).where(TenantNamespace.tenant_id == tenant_id))
+    ).scalar_one_or_none()
+    if status is not None and status != "active":
+        raise AuthenticationError("The organisation is not active")
 
 
 def login_user_stmt(identifier: str):
@@ -177,6 +192,18 @@ def login_user_stmt(identifier: str):
     if not settings.tenant_scoped_identity_enabled:
         stmt = stmt.where(User.tenant_id.is_(None))
     return stmt
+
+
+async def _claims_or_refusal(
+    db: AsyncSession, *, user: User, identifier: str, requested_tenant_id: uuid.UUID | None,
+) -> dict | None:
+    try:
+        return await _claims_for_user(db, user=user, requested_tenant_id=requested_tenant_id)
+    except AuthenticationError:
+        await _refuse_sign_in(
+            db, identifier=identifier, user=user, reason="tenant_not_available", tenant_id=requested_tenant_id,
+        )
+        raise
 
 
 async def login(
@@ -201,7 +228,7 @@ async def login(
     user = (await db.execute(login_user_stmt(identifier))).scalar_one_or_none()
     failure_key = _account_failure_key(None, identifier, user)
     if await _account_failures(redis, failure_key) >= settings.LOGIN_ACCOUNT_FAILURE_LIMIT:
-        logger.info("login.failed", identifier=identifier, reason="account_throttled")
+        await _refuse_sign_in(db, identifier=identifier, user=user, reason="account_throttled", outcome="blocked")
         raise AccountLoginThrottledError("Too many failed login attempts; try again later")
 
     # Constant-work password check regardless of whether `user` exists --
@@ -212,50 +239,64 @@ async def login(
 
     if user is None or not password_ok:
         await _record_account_failure(redis, failure_key)
-        logger.info("login.failed", identifier=identifier, reason="invalid_credentials")
+        await _refuse_sign_in(db, identifier=identifier, user=user, reason="invalid_credentials")
         raise AuthenticationError("Invalid credentials")
 
     if not user.is_active:
-        logger.info("login.failed", identifier=identifier, reason="inactive")
+        await _refuse_sign_in(db, identifier=identifier, user=user, reason="inactive")
         raise AuthenticationError("Account is deactivated")
 
     await _clear_account_failures(redis, failure_key)
-    # An account of an organisation always carries it; a legacy global account's tenant comes from its memberships.
-    membership_claims = await _claims_for_user(db, user=user, requested_tenant_id=tenant_id)
-    access_token, _ = create_access_token(user_id=user.id, **(membership_claims or {}))
-
-    refresh_row = RefreshToken(
-        user_id=user.id,
-        expires_at=datetime.now(UTC) + _refresh_lifetime(),
-        user_agent=user_agent, ip_address=ip_address,
+    membership_claims = await _claims_or_refusal(db, user=user, identifier=identifier, requested_tenant_id=tenant_id)
+    pair = await issue_session(
+        db, user=user, claims=membership_claims, amr=["pwd"], user_agent=user_agent, ip_address=ip_address,
+        tenant_id=tenant_id,
     )
-    db.add(refresh_row)
-    await db.flush()
-    refresh_token = create_refresh_token(user_id=user.id, token_id=refresh_row.id)
-    await db.commit()
-
     logger.info("login.success", user_id=str(user.id), tenant_id=str(tenant_id) if tenant_id else None)
-    return access_token, refresh_token
+    return pair
 
 
-async def _issue_pair(
-    db: AsyncSession, *, user: User, claims: dict | None,
-    user_agent: str | None, ip_address: str | None,
-    bound_tenant_id: uuid.UUID | None = None,
+async def issue_session(
+    db: AsyncSession, *, user: User, claims: dict | None, amr: list[str],
+    user_agent: str | None = None, ip_address: str | None = None,
+    bound_tenant_id: uuid.UUID | None = None, tenant_id: uuid.UUID | None = None,
+    event_type: str = "sign_in",
 ) -> tuple[str, str]:
+    """A new session with its first token pair and its security record, committed. The caller has already decided
+    that this account may sign in."""
     access_token, _ = create_access_token(user_id=user.id, **(claims or {}))
+    session = await session_service.start(
+        db, user_id=user.id, amr=amr, ip_address=ip_address, user_agent=user_agent,
+    )
     refresh_row = RefreshToken(
-        user_id=user.id,
-        expires_at=datetime.now(UTC) + _refresh_lifetime(),
-        user_agent=user_agent, ip_address=ip_address,
+        user_id=user.id, session_id=session.id,
+        expires_at=min(datetime.now(UTC) + _refresh_lifetime(), session.absolute_expires_at),
+        user_agent=session.user_agent, ip_address=session.ip_address,
     )
     db.add(refresh_row)
     await db.flush()
     refresh_token = create_refresh_token(
         user_id=user.id, token_id=refresh_row.id, bound_tenant_id=bound_tenant_id,
     )
+    records.record(
+        db, event_type, user=user, tenant_id=(claims or {}).get("tenant_id") or bound_tenant_id or tenant_id,
+        session_id=session.id, ip_address=session.ip_address, user_agent=session.user_agent,
+    )
     await db.commit()
     return access_token, refresh_token
+
+
+async def _refuse_sign_in(
+    db: AsyncSession, *, identifier: str, user: User | None, reason: str, tenant_id: uuid.UUID | None = None,
+    outcome: str = "failure",
+) -> None:
+    """Keeps the record of a refused sign-in. Committed here: the request ends in an error."""
+    logger.info("login.failed", identifier=identifier, reason=reason)
+    records.record(
+        db, "sign_in", outcome, user=user, tenant_id=tenant_id, reason=reason,
+        name_digest=None if user is not None else records.name_digest(identifier),
+    )
+    await db.commit()
 
 
 def _account_failure_key(tenant_id: uuid.UUID | None, identifier: str, user: User | None) -> str:
@@ -314,7 +355,9 @@ async def _login_in_tenant(
     # answer for a wrong code and a wrong password stays the same.
     failure_key = _account_failure_key(resolved, identifier, user)
     if await _account_failures(redis, failure_key) >= settings.LOGIN_ACCOUNT_FAILURE_LIMIT:
-        logger.info("login.failed", identifier=identifier, reason="account_throttled", tenant_scoped=True)
+        await _refuse_sign_in(
+            db, identifier=identifier, user=user, reason="account_throttled", tenant_id=resolved, outcome="blocked",
+        )
         raise AccountLoginThrottledError("Too many failed login attempts; try again later")
 
     # Same constant-work password check as the legacy path, whether or not
@@ -324,22 +367,22 @@ async def _login_in_tenant(
     )
     if user is None or not password_ok:
         await _record_account_failure(redis, failure_key)
-        logger.info("login.failed", identifier=identifier, reason="invalid_credentials", tenant_scoped=True)
+        await _refuse_sign_in(db, identifier=identifier, user=user, reason="invalid_credentials", tenant_id=resolved)
         raise AuthenticationError("Invalid credentials")
     if not user.is_active:
-        logger.info("login.failed", identifier=identifier, reason="inactive", tenant_scoped=True)
+        await _refuse_sign_in(db, identifier=identifier, user=user, reason="inactive", tenant_id=resolved)
         raise AuthenticationError("Account is deactivated")
 
     # A tenant-scoped account is bound to its own tenant; a global legacy
     # account must hold an active membership in the named tenant
     # (_resolve_membership_claims raises otherwise) -- either way the token
     # carries exactly the tenant the login named.
-    claims = await _claims_for_user(db, user=user, requested_tenant_id=resolved)
+    claims = await _claims_or_refusal(db, user=user, identifier=identifier, requested_tenant_id=resolved)
     # The session is bound to the tenant the login named: its refresh
     # token carries it, so a later refresh cannot re-bind a global legacy
     # account to another of its tenants (no cross-tenant switching).
-    access_token, refresh_token = await _issue_pair(
-        db, user=user, claims=claims, user_agent=user_agent, ip_address=ip_address,
+    access_token, refresh_token = await issue_session(
+        db, user=user, claims=claims, amr=["pwd"], user_agent=user_agent, ip_address=ip_address,
         bound_tenant_id=resolved,
     )
     await _clear_account_failures(redis, failure_key)
@@ -385,39 +428,21 @@ async def mint_for_verified_identity(
         raise AuthenticationError("Account is deactivated")
 
     membership_claims = await _claims_for_user(db, user=user, requested_tenant_id=tenant_id)
-    access_token, _ = create_access_token(user_id=user.id, **(membership_claims or {}))
-
-    refresh_row = RefreshToken(
-        user_id=user.id,
-        expires_at=datetime.now(UTC) + _refresh_lifetime(),
-        user_agent=user_agent, ip_address=ip_address,
+    pair = await issue_session(
+        db, user=user, claims=membership_claims, amr=["pwd"], user_agent=user_agent, ip_address=ip_address,
+        tenant_id=tenant_id, event_type="sign_in_verified_by_core",
     )
-    db.add(refresh_row)
-    await db.flush()
-    refresh_token = create_refresh_token(user_id=user.id, token_id=refresh_row.id)
-    await db.commit()
-
     logger.info(
         "mint_for_verified_identity.success",
         user_id=str(user.id), tenant_id=str(tenant_id) if tenant_id else None,
     )
-    return access_token, refresh_token
+    return pair
 
 
 def _refresh_lifetime() -> timedelta:
     """Refresh-row lifetime: the configured REFRESH_TOKEN_EXPIRE_DAYS (default 14), the same value the refresh
     JWT's own `exp` uses, so the row and the token cannot disagree."""
     return timedelta(days=settings.REFRESH_TOKEN_EXPIRE_DAYS)
-
-
-def revoke_all_refresh_tokens_stmt(user_id: uuid.UUID):
-    """UPDATE that revokes every live refresh row of a user. The caller executes it in its own transaction (so a
-    password change and the revocation commit together) and then writes the Redis marker for access tokens."""
-    return (
-        RefreshToken.__table__.update()
-        .where(RefreshToken.user_id == user_id, RefreshToken.revoked.is_(False))
-        .values(revoked=True)
-    )
 
 
 async def refresh(
@@ -445,6 +470,12 @@ async def refresh(
         logger.warning("refresh.failed", reason="unknown_row", jti=str(token_id))
         raise AuthenticationError("Invalid refresh token")
 
+    if row.revoked and row.last_used_at is None:
+        # Revoked without ever being rotated: a sign-out, a password change or a disabled account. Nothing newer
+        # grew from it, so presenting it again is not reuse and costs no other session.
+        logger.info("refresh.failed", reason="revoked", jti=str(token_id))
+        raise AuthenticationError("Invalid refresh token")
+
     if row.revoked:
         replayed = await _replay_within_grace(db, row, refresh_token, redis)
         if replayed is not None:
@@ -469,14 +500,18 @@ async def refresh(
             datetime.now(UTC) - row.last_used_at < _REUSE_GRACE_WINDOW
         )
         if recently_revoked:
-            newer_session = await db.execute(
+            same_session = (
+                RefreshToken.session_id == row.session_id if row.session_id is not None
+                else RefreshToken.user_id == row.user_id
+            )
+            newer_token = await db.execute(
                 select(RefreshToken.id).where(
-                    RefreshToken.user_id == row.user_id,
+                    same_session,
                     RefreshToken.revoked.is_(False),
                     RefreshToken.expires_at > datetime.now(UTC),
                 ).limit(1)
             )
-            if newer_session.scalar_one_or_none() is not None:
+            if newer_token.scalar_one_or_none() is not None:
                 logger.info(
                     "refresh.late_reuse_after_rotation",
                     user_id=str(row.user_id), jti=str(token_id),
@@ -484,16 +519,19 @@ async def refresh(
                 raise AuthenticationError("Invalid refresh token")
 
         # Reuse of an already-rotated-away token, with no such innocent
-        # explanation: revoke the whole family for this user, same as
-        # Core's own reuse-detection behavior.
-        await db.execute(
-            RefreshToken.__table__.update()
-            .where(RefreshToken.user_id == row.user_id, RefreshToken.revoked.is_(False))
-            .values(revoked=True)
+        # explanation: end the session it belongs to. A token from before
+        # sessions existed cannot say which one, so all of the account's end.
+        if row.session_id is not None:
+            await session_service.end(db, row.session_id, "reuse_detected")
+        else:
+            await session_service.end_all(db, row.user_id, "reuse_detected")
+        records.record(
+            db, "refresh_token_reuse", "blocked", user_id=row.user_id, session_id=row.session_id,
+            tenant_id=bound_tenant_id,
         )
         await db.commit()
         logger.error("refresh.reuse_detected", user_id=str(row.user_id), jti=str(token_id))
-        raise AuthenticationError("Refresh token reuse detected -- all sessions revoked")
+        raise AuthenticationError("Refresh token reuse detected -- the session has been ended")
 
     now = datetime.now(UTC)
     if row.expires_at <= now:
@@ -504,7 +542,7 @@ async def refresh(
     # tokens (audit D-6). Its whole refresh family is ended, durably, in the same transaction.
     user = await db.get(User, row.user_id)
     if user is None or not user.is_active:
-        await db.execute(revoke_all_refresh_tokens_stmt(row.user_id))
+        await session_service.end_all(db, row.user_id, "account_disabled")
         await db.commit()
         logger.info("refresh.failed", reason="inactive_user", user_id=str(row.user_id), jti=str(token_id))
         raise AuthenticationError("Account is deactivated")
@@ -519,11 +557,32 @@ async def refresh(
         logger.info("refresh.failed", reason="session_revoked", user_id=str(row.user_id), jti=str(token_id))
         raise AuthenticationError("Session has been revoked")
 
+    session = None
+    if row.session_id is not None:
+        session = await db.get(AuthSession, row.session_id, populate_existing=True)
+        if session is None or session.ended_at is not None:
+            logger.info("refresh.failed", reason="session_ended", jti=str(token_id))
+            raise AuthenticationError("Session has ended")
+    else:
+        # Issued before sessions existed: it gets one now.
+        session = await session_service.start(
+            db, user_id=row.user_id, amr=["pwd"], auth_time=row.created_at,
+            ip_address=row.ip_address, user_agent=row.user_agent,
+        )
+        row.session_id = session.id
+    if session.absolute_expires_at <= now:
+        await session_service.end(db, session.id, "expired")
+        await db.commit()
+        logger.info("refresh.failed", reason="session_expired", jti=str(token_id))
+        raise AuthenticationError("Session has expired")
+
     # Rotate: revoke this row, issue a brand-new one.
     row.revoked = True
     row.last_used_at = now
+    session.last_seen_at = now
     new_row = RefreshToken(
-        user_id=row.user_id, expires_at=now + _refresh_lifetime(),
+        user_id=row.user_id, session_id=session.id,
+        expires_at=min(now + _refresh_lifetime(), session.absolute_expires_at),
         user_agent=row.user_agent, ip_address=row.ip_address,
     )
     db.add(new_row)
@@ -596,13 +655,14 @@ async def logout(
         return
 
     if all_devices:
-        await db.execute(
-            RefreshToken.__table__.update()
-            .where(RefreshToken.user_id == row.user_id)
-            .values(revoked=True)
-        )
+        await session_service.end_all(db, row.user_id, "logout")
     else:
         row.revoked = True
+        if row.session_id is not None:
+            await session_service.end(db, row.session_id, "logout")
+    records.record(
+        db, "sign_out", user_id=row.user_id, session_id=row.session_id, all_devices=all_devices or None,
+    )
     await db.commit()
 
     # Only an explicit "log out everywhere" should end every other active

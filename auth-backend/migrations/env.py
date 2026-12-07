@@ -7,9 +7,9 @@ from alembic import context
 from sqlalchemy import pool
 from sqlalchemy.ext.asyncio import async_engine_from_config
 
+import app.models  # noqa: F401 -- registers every table's metadata
 from app.core.config import settings
 from app.core.database import Base
-from app.models import RefreshToken, ServiceAccount, TenantMembership, User  # noqa: F401 -- registers metadata
 
 config = context.config
 if config.config_file_name is not None:

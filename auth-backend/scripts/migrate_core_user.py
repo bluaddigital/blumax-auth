@@ -110,7 +110,7 @@ import uuid
 from dataclasses import dataclass, field
 from typing import Literal
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 
 from app.core.database import AsyncSessionLocal
@@ -152,6 +152,11 @@ class InvalidRow:
     value: str | None  # safe to print -- never the hashed_password itself
 
 
+def _usable_hash(value: object) -> bool:
+    """The database allows an account without a password (one that is invited); a migrated account must have one."""
+    return isinstance(value, str) and bool(value.strip())
+
+
 def parse_row(row_number: int, raw: object) -> ValidRow | InvalidRow:
     if not isinstance(raw, dict):
         return InvalidRow(row_number, "INVALID_JSON_ROW", None, None)
@@ -168,6 +173,9 @@ def parse_row(row_number: int, raw: object) -> ValidRow | InvalidRow:
 
     if not isinstance(raw["is_active"], bool):
         return InvalidRow(row_number, "INVALID_IS_ACTIVE", "is_active", str(raw["is_active"])[:200])
+
+    if not _usable_hash(raw["hashed_password"]):
+        return InvalidRow(row_number, "MISSING_FIELD", "hashed_password", None)
 
     raw_identifier = str(raw["identifier"])
     username = raw.get("username")
@@ -286,7 +294,9 @@ async def classify(db, valid_rows: list[ValidRow]) -> MigrationPlan:
             continue
 
         existing_by_identifier = (
-            await db.execute(select(User).where(User.identifier == row.identifier, User.tenant_id.is_(None)))
+            await db.execute(select(User).where(
+                func.lower(User.identifier) == func.lower(row.identifier), User.tenant_id.is_(None),
+            ))
         ).scalar_one_or_none()
         if existing_by_identifier is not None:
             conflicts.append(ConflictRow(
@@ -322,6 +332,9 @@ async def apply_plan(db, plan: MigrationPlan) -> ApplyResult:
     never aborts processing of the remaining rows."""
     result = ApplyResult()
     for row in plan.to_insert:
+        if not _usable_hash(row.hashed_password):
+            result.errors.append(ErrorRow(row.row_number, row.id, "no password hash"))
+            continue
         try:
             db.add(User(
                 id=row.id, identifier=row.identifier, username=row.username,

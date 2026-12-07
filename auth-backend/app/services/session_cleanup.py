@@ -4,6 +4,8 @@
     its own `exp` before any row is read, so the row protects nothing any more. Revoked rows that have NOT expired
     stay: reuse detection needs them.
   - An expired replay copy (the sealed next token pair kept for the grace window) is cleared.
+  - A session that ended, passed its absolute end, or has had no token left to use for SESSION_RECORD_RETENTION_DAYS
+    is deleted (it holds an address); so are invitations expired that long, and old processed-request marks.
 
 Runs inside every web process; a Postgres advisory lock lets only one of them work at a time. It works in small
 batches and skips rows a request is holding, so it never makes a refresh wait.
@@ -11,14 +13,17 @@ batches and skips rows a request is holding, so it never makes a refresh wait.
 from __future__ import annotations
 
 import asyncio
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from datetime import UTC, datetime, timedelta
 
 import structlog
-from sqlalchemy import delete, func, or_, select, update
+from sqlalchemy import and_, delete, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from app.models.invitation import Invitation
+from app.models.outbox import ProcessedEvent
 from app.models.refresh_token import RefreshToken
+from app.models.session import AuthSession
 
 logger = structlog.get_logger(__name__)
 
@@ -30,6 +35,8 @@ _FIRST_RUN_DELAY_SECONDS = 60
 class CleanupResult:
     deleted: int
     copies_cleared: int
+    sessions_deleted: int = 0
+    invitations_deleted: int = 0
 
 
 async def _in_batches(db: AsyncSession, statement, batch_size: int) -> int:
@@ -46,7 +53,9 @@ async def _in_batches(db: AsyncSession, statement, batch_size: int) -> int:
             return total
 
 
-async def cleanup_sessions(db: AsyncSession, *, retention_days: int, batch_size: int = 1000) -> CleanupResult:
+async def cleanup_sessions(
+    db: AsyncSession, *, retention_days: int, record_retention_days: int = 90, batch_size: int = 1000,
+) -> CleanupResult:
     now = datetime.now(UTC)
 
     def batch(*where):
@@ -69,11 +78,39 @@ async def cleanup_sessions(db: AsyncSession, *, retention_days: int, batch_size:
         .values(replay_ciphertext=None),
         batch_size,
     )
-    return CleanupResult(deleted=deleted, copies_cleared=cleared)
+    cutoff = now - timedelta(days=record_retention_days)
+    has_token = select(RefreshToken.id).where(RefreshToken.session_id == AuthSession.id).exists()
+    sessions = await _in_batches(
+        db,
+        delete(AuthSession).where(AuthSession.id.in_(
+            select(AuthSession.id)
+            .where(or_(
+                AuthSession.ended_at < cutoff,
+                AuthSession.absolute_expires_at < cutoff,
+                and_(AuthSession.last_seen_at < cutoff, ~has_token),
+            ))
+            .limit(batch_size)
+            .with_for_update(skip_locked=True)
+        )),
+        batch_size,
+    )
+    invitations = await _in_batches(
+        db,
+        delete(Invitation).where(Invitation.id.in_(
+            select(Invitation.id).where(Invitation.expires_at < cutoff).limit(batch_size)
+            .with_for_update(skip_locked=True)
+        )),
+        batch_size,
+    )
+    await db.execute(delete(ProcessedEvent).where(ProcessedEvent.processed_at < cutoff))
+    await db.commit()
+    return CleanupResult(
+        deleted=deleted, copies_cleared=cleared, sessions_deleted=sessions, invitations_deleted=invitations,
+    )
 
 
 async def run_periodically(
-    sessions: async_sessionmaker, *, interval_seconds: float, retention_days: int,
+    sessions: async_sessionmaker, *, interval_seconds: float, retention_days: int, record_retention_days: int = 90,
     first_delay_seconds: float = _FIRST_RUN_DELAY_SECONDS,
 ) -> None:
     """Until cancelled. A failed run is logged and tried again at the next interval."""
@@ -81,11 +118,11 @@ async def run_periodically(
     while True:
         try:
             async with sessions() as db:
-                result = await cleanup_sessions(db, retention_days=retention_days)
-            if result.deleted or result.copies_cleared:
-                logger.info(
-                    "sessions.cleanup", deleted=result.deleted, copies_cleared=result.copies_cleared,
+                result = await cleanup_sessions(
+                    db, retention_days=retention_days, record_retention_days=record_retention_days,
                 )
+            if any(asdict(result).values()):
+                logger.info("sessions.cleanup", **asdict(result))
         except Exception:
             logger.exception("sessions.cleanup_failed")
         await asyncio.sleep(interval_seconds)

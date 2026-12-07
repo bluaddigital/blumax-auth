@@ -22,6 +22,7 @@ class RefreshToken(Base):
     __table_args__ = (
         # Both serve the clean-up job (app/services/session_cleanup.py).
         Index("ix_refresh_tokens_expires_at", "expires_at"),
+        Index("ix_refresh_tokens_session_id", "session_id"),
         Index(
             "ix_refresh_tokens_replay_expiry", "replay_expires_at",
             postgresql_where=text("replay_ciphertext IS NOT NULL"),
@@ -31,6 +32,11 @@ class RefreshToken(Base):
     id: Mapped[uuid.UUID] = mapped_column(PGUUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     user_id: Mapped[uuid.UUID] = mapped_column(
         PGUUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    # The sign-in this token belongs to. NULL only on tokens issued before sessions existed; they get one when
+    # they are next refreshed.
+    session_id: Mapped[uuid.UUID | None] = mapped_column(
+        PGUUID(as_uuid=True), ForeignKey("sessions.id", ondelete="CASCADE"), nullable=True,
     )
     revoked: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)

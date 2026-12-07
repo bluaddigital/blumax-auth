@@ -2,6 +2,28 @@
 
 Started with 0.5.2; earlier releases are described in their tag commits (`git log v0.5.1`).
 
+## auth-backend: sessions, security record, tenant provisioning (unreleased)
+
+Service only. Contains migration `011` (adds only; older code runs on the new schema).
+
+- **Sessions.** One per sign-in. A session ends on sign-out, password change or reuse of a rotated refresh token, and
+  at `SESSION_ABSOLUTE_MAX_DAYS` (default 90) however often it is refreshed. **Reuse now ends that session only**, not
+  every session of the account. A refresh token revoked by sign-out or a password change is simply refused. Tokens
+  issued before the upgrade get a session when next refreshed. `GET /auth/sessions`, `DELETE /auth/sessions/{id}`.
+- **Security record** (`security_events`): sign-ins and refusals, password and account changes, invitations, tenant and
+  grant changes. Append only (a trigger refuses update, delete and truncate); written in the same transaction as the
+  change. A name that matched no account is stored as a hash.
+- **Provisioning without Core**, for a service account with `may_provision_tenants` (new,
+  `provision_service_account.py create --may-provision-tenants`): `PUT/GET /admin/tenants/{id}`,
+  `POST /admin/tenants/{id}/invitations` (idempotent by `request_id`; needs a username, unique across the platform,
+  and an e-mail, unique inside the organisation), `POST .../users/{user_id}/invitation`
+  (new link or administrator reset). The person sets the password with `POST /auth/invitations/accept`. Invitations
+  need `TENANT_SCOPED_IDENTITY_MODE=on`. A suspended or closed tenant cannot sign in or refresh.
+- **Outgoing events** are written to `outbox_events`. **Nothing publishes them yet.**
+- No e-mail is sent: the caller receives the invitation token and delivers it.
+- `scripts/migrate_core_user.py` refuses a row without a password hash itself (the column now allows null), and
+  detects an existing identifier ignoring case.
+
 ## auth-backend: sign-in and session fixes (unreleased)
 
 Service only; the `blumax_auth` package is unchanged. Contains migration `010`.

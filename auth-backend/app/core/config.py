@@ -82,6 +82,12 @@ class Settings(BaseSettings):
     # refresh row is kept before it is deleted.
     SESSION_CLEANUP_INTERVAL_SECONDS: int = 300
     REFRESH_ROW_RETENTION_DAYS: int = 7
+    # A session ends this long after sign-in however often it is refreshed.
+    SESSION_ABSOLUTE_MAX_DAYS: int = 90
+    # Finished sessions (they hold addresses) and finished invitations are deleted after this long.
+    SESSION_RECORD_RETENTION_DAYS: int = 90
+    # How long an invitation or an administrator's reset link works.
+    INVITATION_TTL_HOURS: int = 72
 
     # --- Rate limiting (login) ----------------------------------------------
     LOGIN_RATE_LIMIT_MAX_ATTEMPTS: int = 10

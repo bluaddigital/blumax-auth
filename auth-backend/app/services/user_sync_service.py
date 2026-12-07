@@ -15,7 +15,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.session_revocation import revoke_user_sessions
 from app.models.user import User, normalize_username
-from app.services.auth_service import revoke_all_refresh_tokens_stmt
+from app.services import records, session_service
 
 logger = structlog.get_logger(__name__)
 
@@ -95,12 +95,16 @@ async def _apply_core_user(
     if existing is None:
         if identifier is None:
             return
-        db.add(User(
+        user = User(
             id=user_id, identifier=_normalize_identifier(identifier),
             username=username, username_normalized=normalize_username(username),
             hashed_password=hashed_password,
             is_active=is_active if is_active is not None else True,
-        ))
+        )
+        db.add(user)
+        await db.flush()
+        records.record(db, "account_created", user=user, actor_type="system", source="core_sync")
+        await records.account_event(db, "account.created", user_id)
         await db.commit()
         return
 
@@ -122,7 +126,9 @@ async def _apply_core_user(
     # user.password_changed: Core sends only user_id + hashed_password, so a bare event (no identifier/username/
     # is_active) IS a password change; a changed hash on any event is one too. Like deactivation it runs on every
     # such event (a relay retry after a failed marker write repairs it).
-    password_changed = hashed_password != existing.hashed_password or (
+    new_hash = hashed_password != existing.hashed_password
+    was_active = existing.is_active
+    password_changed = new_hash or (
         identifier is None and username is None and is_active is None
     )
     existing.hashed_password = hashed_password
@@ -131,7 +137,16 @@ async def _apply_core_user(
     deactivating = is_active is False
     ending_sessions = deactivating or password_changed
     if ending_sessions:
-        await db.execute(revoke_all_refresh_tokens_stmt(user_id))
+        await session_service.end_all(db, user_id, "account_disabled" if deactivating else "password_changed")
+    changes = []
+    if new_hash:
+        changes.append("password_changed")
+    if existing.is_active != was_active:
+        changes.append("enabled" if existing.is_active else "disabled")
+    for change in changes:
+        records.record(db, f"account_{change}", user=existing, actor_type="system", source="core_sync")
+        await db.flush()
+        await records.account_event(db, f"account.{change}", user_id)
     await db.commit()
     if ending_sessions:
         reason = "deactivated" if deactivating else "password_changed"

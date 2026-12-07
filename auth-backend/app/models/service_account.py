@@ -47,13 +47,17 @@ see ServiceTokenClaims's own docstring for why):
                            control plane's job pushes, per tenant, which service may obtain which scoped token.
                            Independent of everything above. An account with this capability can never be the
                            TARGET of a grant (no self-escalation).
+
+  may_provision_tenants    Whether this account may write the tenant directory and invite a tenant's accounts
+                           (the Superadmin control plane). It can reset any tenant account's password through an
+                           invitation, so it is given to that one caller only.
 """
 from __future__ import annotations
 
 import uuid
 from datetime import datetime
 
-from sqlalchemy import Boolean, DateTime, String, func
+from sqlalchemy import Boolean, DateTime, String, func, text
 from sqlalchemy.dialects.postgresql import ARRAY
 from sqlalchemy.dialects.postgresql import UUID as PGUUID
 from sqlalchemy.orm import Mapped, mapped_column
@@ -75,6 +79,9 @@ class ServiceAccount(Base):
     allowed_mint_destinations: Mapped[list[str] | None] = mapped_column(ARRAY(String(50)), nullable=True)
     may_manage_identities: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     may_manage_grants: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    may_provision_tenants: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=text("false"),
+    )
 
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(
