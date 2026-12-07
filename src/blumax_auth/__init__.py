@@ -8,7 +8,7 @@ was copied per service: OPD, IPD and Appointments each shipped a byte-identical
 41-line security.py, none of them wired up. Three copies of dead code is what
 drift looks like before it starts.
 """
-__version__ = "0.8.1"  # keep equal to pyproject.toml [project].version
+__version__ = "0.9.0"  # keep equal to pyproject.toml [project].version
 
 from blumax_auth.context import Actor, AuthContext, ModuleAccess
 from blumax_auth.errors import (
@@ -43,12 +43,16 @@ from blumax_auth.fastapi import (
     warm_jwks,
 )
 from blumax_auth.jwks import JwksCache
-from blumax_auth.module_hook import configure_module_authorizer, module_authorizer, reset_module_authorizer
 from blumax_auth.local_authz import (
     AccessLoader,
     LocalAuthorizer,
     decide_local,
     require_local_permission,
+)
+from blumax_auth.module_hook import (
+    configure_module_authorizer,
+    module_authorizer,
+    reset_module_authorizer,
 )
 from blumax_auth.patient import (
     PATIENT_JWKS_PATH,
@@ -69,6 +73,12 @@ from blumax_auth.permissions import (
     require_permission,
     reset_permissions,
 )
+from blumax_auth.service_client import (
+    AuthServiceTokenClient,
+    ServiceTokenError,
+    ServiceTokenRefused,
+    ServiceTokenUnavailable,
+)
 from blumax_auth.session_revocation import (
     aclose_session_revocation,
     check_session_revocation,
@@ -80,6 +90,10 @@ from blumax_auth.verify import MultiIssuerTokenVerifier, TokenVerifier
 
 __all__ = [
     "__version__",
+    "AuthServiceTokenClient",
+    "ServiceTokenError",
+    "ServiceTokenRefused",
+    "ServiceTokenUnavailable",
     "AccessLoader",
     "ActiveFacilityRequired",
     "Actor",
