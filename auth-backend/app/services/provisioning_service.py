@@ -262,6 +262,9 @@ async def accept(db: AsyncSession, redis: Redis, *, token: str, password: str) -
 
     user.hashed_password = await hash_password_async(password)
     row.accepted_at = now
+    if user.email_verified_at is None and user.identifier and "@" in user.identifier:
+        # The invitation reached the person who now holds it; it is delivered to this address (control plane's duty).
+        user.email_verified_at = now
     reset = row.purpose == "reset"
     if reset:
         await session_service.end_all(db, user.id, "password_changed")
