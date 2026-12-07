@@ -2,6 +2,30 @@
 
 Started with 0.5.2; earlier releases are described in their tag commits (`git log v0.5.1`).
 
+## blumax-auth library 0.7.0: BluMax Auth tokens and module-owned authorisation (unreleased)
+
+Additive. A service that changes nothing behaves exactly as on 0.6.5 (Core profile is the default; every new
+`AuthContext` field has a neutral default). Not tagged yet.
+
+- **Auth token profile.** `configure(..., profile="auth", product_audience="blumax-<service>")`, or
+  `TrustAnchor(..., profile="auth", product_audience=...)` inside `also_trust` to accept Core's and Auth's tokens side by
+  side. The product audience is required **and enforced** (a token for another product is refused). Human tokens need
+  `sid` and exactly one of `tid` / `adm` (platform scope); service tokens need `tid` and a non-empty `scope`; `act` is
+  refused. `rol`, `arc`, `fac`, `afc`, `tsl` are **ignored** even when present: the context is identity only,
+  archetype `VIEWER`, `facility_ids` **empty** (not `None`, which would mean unrestricted).
+- **New `AuthContext` fields:** `issuer_kind` ("core" / "auth"), `service_actions` (a service token's `scope`),
+  `auth_time`, `amr`, `module_access`; `is_auth_issued`; `with_module_access(access, active_facility_id=)`.
+- **Module-owned authorisation** (`blumax_auth.local_authz`): a module implements `AccessLoader.load(tenant_id, user_id)`
+  over its own tables and returns `ModuleAccess(roles, permissions, facility_ids, version)`. `LocalAuthorizer` caches it
+  per person (30 s default, negative answers 5 s, bounded, single-flight, `invalidate*`), denies by default, refuses with
+  503 when the module's database cannot answer (never an allow; an optional `stale_ttl_seconds` bridges short outages).
+  `require_local_permission(code, authorizer=, mode=, legacy=, allow_platform_admin=False, service_scope=None)` is the
+  route dependency. Rollout switch per route group: `legacy` (old decision, default for the migration), `compare` (old
+  decision stands, disagreements counted in `blumax_local_authz_total` and logged), `enforce` (the module decides).
+- Does **not** need Core, Core's Redis or Core's catalogue. The older `require_permission` / `local_permissions` paths
+  are untouched and still serve Core tokens.
+- Tests: 54 new (`tests/test_auth_tokens_and_local_authz.py`); whole suite 844 passed, 28 skipped, 1 expected failure.
+
 ## auth-backend: password recovery by verified e-mail (unreleased)
 
 Service only. Contains migration `015` (one nullable column `users.email_verified_at`; older code ignores it).

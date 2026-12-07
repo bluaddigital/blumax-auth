@@ -16,6 +16,10 @@ from blumax_auth.metrics import service_audience_missing as _count_audience_miss
 
 ALGORITHM = "RS256"
 
+#: Token profiles: "core" = tokens minted by Core (claims carry role, archetype, facilities); "auth" = BluMax Auth
+#: tokens (identity only, see _to_auth_context).
+PROFILES = frozenset({"core", "auth"})
+
 _log = logging.getLogger("blumax_auth.verify")
 
 #: At most one `token_service_audience_missing` log line per verifier per this many seconds (the counter counts all).
@@ -39,7 +43,18 @@ class TokenVerifier:
         audience: str,
         leeway_seconds: int = 30,
         service_audience: str | None = None,
+        profile: str = "core",
+        product_audience: str | None = None,
     ) -> None:
+        # 0.7.0: profile "auth" verifies tokens signed by BluMax Auth (identity only; thin product tokens and scoped
+        # service tokens). It REQUIRES `product_audience` (this service's own audience, e.g. "blumax-billing") and
+        # ENFORCES it: a token minted for another product is refused. Core's observe-only `service_audience` is not used.
+        if profile not in PROFILES:
+            raise ValueError(f"unknown token profile {profile!r}; expected one of {sorted(PROFILES)}")
+        if profile == "auth" and not product_audience:
+            raise ValueError("the 'auth' token profile needs product_audience (this service's own audience)")
+        self._profile = profile
+        self._product_audience = product_audience
         self._jwks = jwks
         self._issuer = issuer
         self._audience = audience
@@ -90,6 +105,9 @@ class TokenVerifier:
         token_type = claims.get("type")
         if token_type not in ("access", "service"):
             raise InvalidToken("Token type must be 'access' or 'service'")
+
+        if self._profile == "auth":
+            return _to_auth_context(claims, is_service=token_type == "service", product_audience=self._product_audience)
 
         if self._service_audience is not None and claims.get("ver") == 2:
             self._observe_service_audience(claims)
@@ -237,6 +255,78 @@ def _to_context(claims: dict[str, Any], *, is_service: bool) -> AuthContext:
         assigned_facility_ids=assigned_facility_ids,
         session_id=_optional_uuid(claims, "sid"),
         actor=_actor(claims, is_service=is_service),
+    )
+
+
+def _to_auth_context(claims: dict[str, Any], *, is_service: bool, product_audience: str | None) -> AuthContext:
+    """The context of a token signed by BluMax Auth: who the caller is and which organisation they belong to, nothing
+    more. Anything about what they may do comes from the receiving module's own tables (local_authz.py).
+
+    Refused: a token whose `aud` lacks this service's own audience; a human token with no session id (`sid`); one that
+    names neither an organisation (`tid`) nor the platform scope (`adm`), or both; a service token with no organisation
+    or no `scope`; any token carrying an actor (`act`), which Auth never issues.
+
+    Ignored even when present: `rol`, `arc`, `fac`, `afc`, `tsl`. They are not Auth's to decide (a copied role name in
+    Auth's membership table must never become authority in a module). The context is fail-closed: archetype VIEWER,
+    `facility_ids` EMPTY (not None -- None would mean unrestricted), until a module attaches its own ModuleAccess.
+    """
+    aud = claims.get("aud")
+    audiences = aud if isinstance(aud, list) else [aud]
+    if product_audience not in audiences:
+        raise InvalidToken("Token was not issued for this service")
+    if claims.get("act") is not None:
+        raise InvalidToken("An Auth token cannot carry an actor")
+
+    user_id = _uuid(claims, "sub")
+    if user_id is None:
+        raise InvalidToken("Token missing subject claim")
+    tenant_id = _uuid(claims, "tid")
+    is_admin = claims.get("adm") is True
+    if "adm" in claims and not isinstance(claims["adm"], bool):
+        raise InvalidToken("Token claim 'adm' is malformed")
+
+    service_actions: frozenset[str] = frozenset()
+    session_id = None
+    if is_service:
+        if is_admin:
+            raise InvalidToken("A service token cannot carry the platform scope")
+        if tenant_id is None:
+            raise InvalidToken("A service token must name its organisation")
+        scope = claims.get("scope")
+        if not isinstance(scope, str) or not scope.split():
+            raise InvalidToken("A service token must carry a scope")
+        service_actions = frozenset(scope.split())
+    else:
+        session_id = _uuid(claims, "sid")
+        if session_id is None:
+            raise InvalidToken("Token missing session id")
+        if (tenant_id is None) == (not is_admin):
+            # exactly one of: an organisation, or the platform scope (which has no organisation)
+            raise InvalidToken("Token must name an organisation or carry the platform scope, not both and not neither")
+
+    amr = claims.get("amr")
+    auth_time = claims.get("auth_time")
+    return AuthContext(
+        user_id=user_id,
+        tenant_id=tenant_id,
+        tenant_slug=None,
+        role=None,
+        archetype="VIEWER",
+        facility_ids=frozenset(),
+        person_id=None,
+        provider_id=None,
+        is_platform_admin=is_admin,
+        jti=claims.get("jti"),
+        is_service=is_service,
+        issued_at=_issued_at(claims),
+        active_facility_id=None,
+        assigned_facility_ids=frozenset(),
+        session_id=session_id,
+        actor=None,
+        issuer_kind="auth",
+        service_actions=service_actions,
+        auth_time=datetime.fromtimestamp(auth_time, tz=UTC) if isinstance(auth_time, int) else None,
+        amr=tuple(str(a) for a in amr) if isinstance(amr, list) else (),
     )
 
 
