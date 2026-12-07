@@ -29,7 +29,7 @@ from app.core.security import (
     needs_rehash,
     verify_password_constant_time_async,
 )
-from app.core.session_revocation import is_session_revoked, revoke_user_sessions
+from app.core.session_revocation import is_session_revoked, revoke_session, revoke_user_sessions
 from app.models.refresh_token import RefreshToken
 from app.models.session import AuthSession
 from app.models.tenant_membership import TenantMembership
@@ -356,6 +356,10 @@ async def login(
     return pair
 
 
+def _session_claims(session: AuthSession) -> dict:
+    return {"session_id": session.id, "auth_time": session.auth_time, "amr": session.amr}
+
+
 async def issue_session(
     db: AsyncSession, *, user: User, claims: dict | None, amr: list[str],
     user_agent: str | None = None, ip_address: str | None = None,
@@ -364,10 +368,10 @@ async def issue_session(
 ) -> tuple[str, str]:
     """A new session with its first token pair and its security record, committed. The caller has already decided
     that this account may sign in."""
-    access_token, _ = create_access_token(user_id=user.id, **(claims or {}))
     session = await session_service.start(
         db, user_id=user.id, amr=amr, ip_address=ip_address, user_agent=user_agent,
     )
+    access_token, _ = create_access_token(user_id=user.id, **_session_claims(session), **(claims or {}))
     refresh_row = RefreshToken(
         user_id=user.id, session_id=session.id,
         expires_at=min(datetime.now(UTC) + _refresh_lifetime(), session.absolute_expires_at),
@@ -635,6 +639,8 @@ async def refresh(
             tenant_id=bound_tenant_id,
         )
         await db.commit()
+        if redis is not None and row.session_id is not None:
+            await revoke_session(redis, str(row.session_id))
         logger.error("refresh.reuse_detected", user_id=str(row.user_id), jti=str(token_id))
         raise AuthenticationError("Refresh token reuse detected -- the session has been ended")
 
@@ -678,6 +684,8 @@ async def refresh(
     if session.absolute_expires_at <= now:
         await session_service.end(db, session.id, "expired")
         await db.commit()
+        if redis is not None:
+            await revoke_session(redis, str(session.id))
         logger.info("refresh.failed", reason="session_expired", jti=str(token_id))
         raise AuthenticationError("Session has expired")
 
@@ -698,7 +706,9 @@ async def refresh(
     membership_claims = await _claims_for_user(
         db, user=user, requested_tenant_id=bound_tenant_id or tenant_id,
     )
-    new_access_token, _ = create_access_token(user_id=row.user_id, **(membership_claims or {}))
+    new_access_token, _ = create_access_token(
+        user_id=row.user_id, **_session_claims(session), **(membership_claims or {}),
+    )
     new_refresh_token = create_refresh_token(
         user_id=row.user_id, token_id=new_row.id, bound_tenant_id=bound_tenant_id,
     )
@@ -770,17 +780,14 @@ async def logout(
     )
     await db.commit()
 
-    # Only an explicit "log out everywhere" should end every other active
-    # session's access token. Concurrent logins across devices/tabs are
-    # intended platform behavior (confirmed 2026-09-23) -- calling this
-    # unconditionally meant one ordinary single-device logout silently ended
-    # every other session for that account, which is exactly what surfaced as
-    # unexplained logouts on a shared/test account used from multiple places
-    # at once. An ordinary logout here still revokes its own refresh token
-    # above; its access token dies at its own expiry, same as before this
-    # revocation mechanism existed.
+    # Only an explicit "log out everywhere" ends the access tokens of other
+    # sessions. Concurrent logins across devices/tabs are intended platform
+    # behavior (confirmed 2026-09-23); an ordinary logout ends the access
+    # tokens of its own session only.
     if all_devices:
         await revoke_user_sessions(redis, str(row.user_id))
+    elif row.session_id is not None:
+        await revoke_session(redis, str(row.session_id))
     logger.info("logout.success", user_id=str(row.user_id), all_devices=all_devices)
 
 
@@ -793,6 +800,7 @@ async def verify_access_token(redis: Redis, token: str) -> dict:
     revoked = await is_session_revoked(
         redis, user_id=claims["sub"], issued_at=claims["iat"].timestamp()
         if hasattr(claims["iat"], "timestamp") else float(claims["iat"]),
+        session_id=claims.get("sid"),
     )
     if revoked:
         raise InvalidToken("session revoked")

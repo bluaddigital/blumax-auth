@@ -13,6 +13,7 @@ import structlog
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
+from app.api.deps import get_redis
 from app.api.grant_routes import grant_router
 from app.api.identity_routes import identity_router
 from app.api.internal_routes import internal_router
@@ -28,7 +29,7 @@ from app.core.config import settings
 from app.core.database import AsyncSessionLocal
 from app.core.log_safety import exception_processor, redact_sensitive_keys
 from app.core.request_context import CallerContextMiddleware
-from app.services import session_cleanup
+from app.services import event_publisher, session_cleanup
 
 structlog.configure(
     processors=[
@@ -52,19 +53,27 @@ structlog.configure(
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     if settings.MFA_SECRET_KEY_FILE.strip():
         mfa_keys.keys()  # a bad key file stops the start, not a later sign-in
-    task = None
+    tasks = []
     if settings.SESSION_CLEANUP_INTERVAL_SECONDS > 0:
-        task = asyncio.create_task(session_cleanup.run_periodically(
+        tasks.append(asyncio.create_task(session_cleanup.run_periodically(
             AsyncSessionLocal,
             interval_seconds=settings.SESSION_CLEANUP_INTERVAL_SECONDS,
             retention_days=settings.REFRESH_ROW_RETENTION_DAYS,
             record_retention_days=settings.SESSION_RECORD_RETENTION_DAYS,
-        ))
+            outbox_retention_days=settings.OUTBOX_RETENTION_DAYS,
+        )))
+    if settings.EVENT_STREAM_NAME.strip():
+        tasks.append(asyncio.create_task(event_publisher.run_periodically(
+            AsyncSessionLocal, get_redis(),
+            stream=settings.EVENT_STREAM_NAME.strip(), maxlen=settings.EVENT_STREAM_MAXLEN,
+            interval_seconds=settings.EVENT_PUBLISH_INTERVAL_SECONDS,
+        )))
     try:
         yield
     finally:
-        if task is not None:
+        for task in tasks:
             task.cancel()
+        for task in tasks:
             with contextlib.suppress(asyncio.CancelledError):
                 await task
 

@@ -21,7 +21,7 @@ from sqlalchemy import and_, delete, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.models.invitation import Invitation
-from app.models.outbox import ProcessedEvent
+from app.models.outbox import OutboxEvent, ProcessedEvent
 from app.models.refresh_token import RefreshToken
 from app.models.session import AuthSession
 
@@ -54,7 +54,8 @@ async def _in_batches(db: AsyncSession, statement, batch_size: int) -> int:
 
 
 async def cleanup_sessions(
-    db: AsyncSession, *, retention_days: int, record_retention_days: int = 90, batch_size: int = 1000,
+    db: AsyncSession, *, retention_days: int, record_retention_days: int = 90, outbox_retention_days: int = 30,
+    batch_size: int = 1000,
 ) -> CleanupResult:
     now = datetime.now(UTC)
 
@@ -103,6 +104,8 @@ async def cleanup_sessions(
         batch_size,
     )
     await db.execute(delete(ProcessedEvent).where(ProcessedEvent.processed_at < cutoff))
+    # Only what has been sent: unsent events are kept however old.
+    await db.execute(delete(OutboxEvent).where(OutboxEvent.published_at < now - timedelta(days=outbox_retention_days)))
     await db.commit()
     return CleanupResult(
         deleted=deleted, copies_cleared=cleared, sessions_deleted=sessions, invitations_deleted=invitations,
@@ -111,7 +114,7 @@ async def cleanup_sessions(
 
 async def run_periodically(
     sessions: async_sessionmaker, *, interval_seconds: float, retention_days: int, record_retention_days: int = 90,
-    first_delay_seconds: float = _FIRST_RUN_DELAY_SECONDS,
+    outbox_retention_days: int = 30, first_delay_seconds: float = _FIRST_RUN_DELAY_SECONDS,
 ) -> None:
     """Until cancelled. A failed run is logged and tried again at the next interval."""
     await asyncio.sleep(min(first_delay_seconds, interval_seconds))
@@ -120,6 +123,7 @@ async def run_periodically(
             async with sessions() as db:
                 result = await cleanup_sessions(
                     db, retention_days=retention_days, record_retention_days=record_retention_days,
+                    outbox_retention_days=outbox_retention_days,
                 )
             if any(asdict(result).values()):
                 logger.info("sessions.cleanup", **asdict(result))

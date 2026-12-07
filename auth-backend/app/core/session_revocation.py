@@ -74,10 +74,31 @@ async def revoke_user_sessions(redis: Redis, user_id: str) -> bool:
     return True
 
 
-async def is_session_revoked(redis: Redis, *, user_id: str, issued_at: float) -> bool:
-    """True if `user_id`'s sessions were revoked at or after `issued_at`."""
+def _sid_key(session_id: str) -> str:
+    # The key blumax_auth reads for a token that carries `sid`.
+    return f"session_revoked_sid:{session_id}"
+
+
+async def revoke_session(redis: Redis, session_id: str) -> bool:
+    """Ends the access tokens of ONE session. Same rules as revoke_user_sessions."""
     try:
-        marker = await redis.get(_key(user_id))
+        await redis.set(
+            _sid_key(session_id), datetime.now(UTC).isoformat(), ex=settings.SESSION_REVOCATION_TTL_SECONDS,
+        )
+    except Exception as exc:
+        logger.error(
+            "session_revocation.marker_write_failed",
+            session_id=session_id, error=str(exc), db_rows_revoked=True,
+        )
+        return False
+    return True
+
+
+async def is_session_revoked(redis: Redis, *, user_id: str, issued_at: float, session_id: str | None = None) -> bool:
+    """True if `user_id`'s sessions, or the one named session, were revoked at or after `issued_at`."""
+    keys = [_key(user_id)] + ([_sid_key(session_id)] if session_id else [])
+    try:
+        markers = await redis.mget(keys)
     except Exception as exc:
         fail_closed = settings.SESSION_REVOCATION_FAIL_MODE == "closed"
         logger.error(
@@ -87,21 +108,26 @@ async def is_session_revoked(redis: Redis, *, user_id: str, issued_at: float) ->
         )
         return fail_closed
 
-    if marker is None:
-        return False
-    try:
-        revoked_at = datetime.fromisoformat(marker)
-    except ValueError:
-        # A marker in the old (pre-Phase-4I-5B) raw-epoch-float format, or
-        # otherwise malformed. Same posture as an unreachable Redis: log
-        # loudly, never silently ignore, and respect the configured fail
-        # mode rather than letting an unhandled exception surface as a 500.
-        fail_closed = settings.SESSION_REVOCATION_FAIL_MODE == "closed"
-        logger.error(
-            "session_revocation.marker_malformed",
-            user_id=user_id, fail_mode=settings.SESSION_REVOCATION_FAIL_MODE,
-            treating_as_revoked=fail_closed,
-        )
-        return fail_closed
     issued_at_dt = datetime.fromtimestamp(issued_at, tz=UTC)
-    return revoked_at >= issued_at_dt
+    for marker in markers:
+        if marker is None:
+            continue
+        try:
+            revoked_at = datetime.fromisoformat(marker)
+        except ValueError:
+            # A marker in the old (pre-Phase-4I-5B) raw-epoch-float format, or
+            # otherwise malformed. Same posture as an unreachable Redis: log
+            # loudly, never silently ignore, and respect the configured fail
+            # mode rather than letting an unhandled exception surface as a 500.
+            fail_closed = settings.SESSION_REVOCATION_FAIL_MODE == "closed"
+            logger.error(
+                "session_revocation.marker_malformed",
+                user_id=user_id, fail_mode=settings.SESSION_REVOCATION_FAIL_MODE,
+                treating_as_revoked=fail_closed,
+            )
+            if fail_closed:
+                return True
+            continue
+        if revoked_at >= issued_at_dt:
+            return True
+    return False

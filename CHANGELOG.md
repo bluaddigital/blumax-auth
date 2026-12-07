@@ -2,6 +2,17 @@
 
 Started with 0.5.2; earlier releases are described in their tag commits (`git log v0.5.1`).
 
+## auth-backend: session id in tokens, outgoing events (unreleased)
+
+Service only; no migration.
+
+- Access tokens carry `sid`, `auth_time` and `amr`.
+- **Signing out one device now ends that session's access token at once**, in Auth and in services that check the
+  shared revocation markers (`session_revoked_sid:{sid}`, already read by `blumax_auth`). The same for ending a session
+  in the list and for detected reuse of a refresh token. Other devices are unaffected.
+- Outgoing events are sent to the Redis stream named in `EVENT_STREAM_NAME` (empty by default: they wait). At least
+  once, oldest first; sent rows are deleted after `OUTBOX_RETENTION_DAYS` (30). **No service consumes them yet.**
+
 ## auth-backend: password rules, second factor, service secret rotation (unreleased)
 
 Service only. Contains migration `012` (adds only). **Rolling the application back after people have set up a second
