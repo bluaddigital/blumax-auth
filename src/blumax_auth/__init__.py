@@ -8,9 +8,9 @@ was copied per service: OPD, IPD and Appointments each shipped a byte-identical
 41-line security.py, none of them wired up. Three copies of dead code is what
 drift looks like before it starts.
 """
-__version__ = "0.6.5"  # keep equal to pyproject.toml [project].version
+__version__ = "0.7.0"  # keep equal to pyproject.toml [project].version
 
-from blumax_auth.context import Actor, AuthContext
+from blumax_auth.context import Actor, AuthContext, ModuleAccess
 from blumax_auth.errors import (
     ActiveFacilityRequired,
     AuthError,
@@ -43,6 +43,12 @@ from blumax_auth.fastapi import (
     warm_jwks,
 )
 from blumax_auth.jwks import JwksCache
+from blumax_auth.local_authz import (
+    AccessLoader,
+    LocalAuthorizer,
+    decide_local,
+    require_local_permission,
+)
 from blumax_auth.patient import (
     PATIENT_JWKS_PATH,
     PatientAuth,
@@ -73,6 +79,7 @@ from blumax_auth.verify import MultiIssuerTokenVerifier, TokenVerifier
 
 __all__ = [
     "__version__",
+    "AccessLoader",
     "ActiveFacilityRequired",
     "Actor",
     "Auth",
@@ -82,6 +89,8 @@ __all__ = [
     "Forbidden",
     "InvalidToken",
     "JwksCache",
+    "LocalAuthorizer",
+    "ModuleAccess",
     "MissingCredentials",
     "MultiIssuerTokenVerifier",
     "PATIENT_JWKS_PATH",
@@ -100,6 +109,7 @@ __all__ = [
     "aclose_permissions",
     "aclose_session_revocation",
     "check_permission",
+    "decide_local",
     "check_session_revocation",
     "configure",
     "configure_patients",
@@ -113,6 +123,7 @@ __all__ = [
     "patient_jwks_cache",
     "require_active_facility",
     "require_auth",
+    "require_local_permission",
     "require_archetype",
     "require_patient",
     "require_permission",

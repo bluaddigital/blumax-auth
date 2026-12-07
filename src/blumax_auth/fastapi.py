@@ -58,6 +58,9 @@ class TrustAnchor:
     audience: str
     ttl_seconds: float = 3600.0
     leeway_seconds: int = 30
+    #: 0.7.0: "auth" for the BluMax Auth issuer (identity-only tokens; needs `product_audience`, enforced), "core" (default).
+    profile: str = "core"
+    product_audience: str | None = None
 
 
 def configure(
@@ -69,6 +72,8 @@ def configure(
     leeway_seconds: int = 30,
     also_trust: list[TrustAnchor] | None = None,
     service_audience: str | None = None,
+    profile: str = "core",
+    product_audience: str | None = None,
 ) -> None:
     """Point this service at Core's key set. Call once, at app startup.
 
@@ -83,13 +88,18 @@ def configure(
 
     `service_audience` (0.6.0, observe only): this service's own access-token-v2 audience, e.g. "blumax-opd" (Core's
     SERVICE_AUDIENCES). A v2 token lacking it is still ACCEPTED (`audience` stays the enforced one) but counted and
-    logged as `token_service_audience_missing`; refusing it is G6. None (default) = no check, exactly as before."""
+    logged as `token_service_audience_missing`; refusing it is G6. None (default) = no check, exactly as before.
+
+    `profile` / `product_audience` (0.7.0): profile="auth" makes the PRIMARY issuer BluMax Auth (identity-only tokens,
+    this service's `product_audience` required and enforced); see TokenVerifier. Default "core": unchanged. To accept
+    both during a migration, keep the primary as is and add the other issuer through `also_trust=[TrustAnchor(...,
+    profile="auth", product_audience="blumax-<service>")]`."""
     global _verifier, _jwks
     _jwks = JwksCache(jwks_url, ttl_seconds=ttl_seconds)
     _caches[:] = [_jwks]
     primary = TokenVerifier(
         _jwks, issuer=issuer, audience=audience, leeway_seconds=leeway_seconds,
-        service_audience=service_audience,
+        service_audience=service_audience, profile=profile, product_audience=product_audience,
     )
     if not also_trust:
         _verifier = primary
@@ -101,7 +111,7 @@ def configure(
         _caches.append(cache)
         verifiers.append(TokenVerifier(
             cache, issuer=anchor.issuer, audience=anchor.audience,
-            leeway_seconds=anchor.leeway_seconds,
+            leeway_seconds=anchor.leeway_seconds, profile=anchor.profile, product_audience=anchor.product_audience,
         ))
     _verifier = MultiIssuerTokenVerifier(verifiers)
 

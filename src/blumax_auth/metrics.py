@@ -233,6 +233,27 @@ _audience = _Family(
 )
 
 
+LOCAL_AUTHZ = "blumax_local_authz_total"
+
+#: Outcomes of a module's own authorisation decision (local_authz.py). Fixed and small.
+LOCAL_AUTHZ_OUTCOMES = frozenset({
+    "allow", "deny", "unavailable", "no_access",
+    "compare_match", "compare_mismatch_local_allows", "compare_mismatch_local_denies", "compare_local_unavailable",
+})
+
+_local_authz = _Family(LOCAL_AUTHZ, "Module-owned (local) authorisation decisions and legacy comparison outcomes", LOCAL_AUTHZ_OUTCOMES)
+
+
+def local_authz_event(outcome: str) -> None:
+    """Count one module-local authorisation outcome (see LOCAL_AUTHZ_OUTCOMES). Never raises."""
+    _local_authz.inc(outcome)
+
+
+def local_authz_snapshot() -> dict[str, int]:
+    """This process's module-local authorisation counts per outcome (independent of the Prometheus flag)."""
+    return dict(_local_authz.tally)
+
+
 def permission_local_event(outcome: str) -> None:
     """Count one local-evaluator outcome (see LOCAL_OUTCOMES). Never raises."""
     _local.inc(outcome)
@@ -269,3 +290,4 @@ def reset_metrics() -> None:
         _session_resolved = False
     _local.reset()
     _audience.reset()
+    _local_authz.reset()

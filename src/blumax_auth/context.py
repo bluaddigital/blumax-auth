@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 
 
@@ -16,6 +16,22 @@ class Actor:
     service_account_id: uuid.UUID
     #: act.svc -- the service account's name ("platform-labs-lab-order-consumer"); None if Core did not say.
     service_name: str | None = None
+
+
+@dataclass(frozen=True)
+class ModuleAccess:
+    """What ONE module's own tables say a person may do in that module (0.7.0).
+
+    Built by the module (through an `AccessLoader`, see local_authz.py), never read from a token: BluMax Auth proves who
+    the person is and which organisation they belong to; the module decides what they may do. `facility_ids` None means
+    every facility of the organisation (the module's own decision); an empty set means none -- same rule as
+    AuthContext.facility_ids. `version` is the module's own counter for the person's access, for audit and compare logs.
+    """
+
+    roles: frozenset[str] = frozenset()
+    permissions: frozenset[str] = frozenset()
+    facility_ids: frozenset[uuid.UUID] | None = frozenset()
+    version: str | int | None = None
 
 
 @dataclass(frozen=True)
@@ -87,6 +103,38 @@ class AuthContext:
     # 0.6.4 (G8): who is acting for `user_id` when the token is a delegated one (Core token exchange, `act` claim); None
     # for a user's own token and for a service token. Record it in audit rows ("via service X on behalf of user Y").
     actor: Actor | None = None
+
+    # 0.7.0: who signed the token. "core" = Core's own tokens (role, archetype and facility claims are Core's and are
+    # trusted as before). "auth" = a BluMax Auth token: identity only. For such a token the role, archetype and facility
+    # claims are IGNORED even if present (a module's own tables decide), `archetype` is the most restrictive value and
+    # `facility_ids` is EMPTY (no facility) until a module attaches its own `ModuleAccess` with `with_module_access`.
+    issuer_kind: str = "core"
+    # RFC 9068 `scope` of a service token (the actions Auth checked against the service account's grant), else empty.
+    service_actions: frozenset[str] = frozenset()
+    # Auth tokens: when and how the person proved who they are (OpenID `auth_time`, RFC 8176 `amr`).
+    auth_time: datetime | None = None
+    amr: tuple[str, ...] = ()
+    # The module's own decision about this person, once resolved (see LocalAuthorizer.resolve). None until then.
+    module_access: ModuleAccess | None = None
+
+    @property
+    def is_auth_issued(self) -> bool:
+        """True for a token signed by BluMax Auth (identity only; the module decides what the person may do)."""
+        return self.issuer_kind == "auth"
+
+    def with_module_access(self, access: ModuleAccess, *, active_facility_id: uuid.UUID | None = None) -> AuthContext:
+        """A copy of this context carrying the module's own decision. The facility scope becomes the module's
+        (`access.facility_ids`), narrowed to `active_facility_id` when given -- which must lie inside that scope, else
+        the narrowing is refused with ValueError (never silently widened)."""
+        facilities = access.facility_ids
+        if active_facility_id is not None:
+            if facilities is not None and active_facility_id not in facilities:
+                raise ValueError("active facility is outside the module's facility grant")
+            return replace(
+                self, module_access=access, facility_ids=frozenset({active_facility_id}),
+                assigned_facility_ids=facilities, active_facility_id=active_facility_id,
+            )
+        return replace(self, module_access=access, facility_ids=facilities, assigned_facility_ids=facilities)
 
     @property
     def is_delegated(self) -> bool:
