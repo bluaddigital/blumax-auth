@@ -14,7 +14,7 @@ from datetime import UTC, datetime, timedelta
 import structlog
 from redis.asyncio import Redis
 from redis.exceptions import RedisError
-from sqlalchemy import func, or_, select
+from sqlalchemy import and_, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
@@ -27,10 +27,10 @@ from app.core.security import (
 )
 from app.core.session_revocation import is_session_revoked, revoke_user_sessions
 from app.models.refresh_token import RefreshToken
-from app.services import refresh_replay
 from app.models.tenant_membership import TenantMembership
 from app.models.tenant_namespace import TenantNamespace, normalize_slug
 from app.models.user import User, normalize_identifier
+from app.services import refresh_replay
 
 logger = structlog.get_logger(__name__)
 
@@ -160,38 +160,23 @@ async def _claims_for_user(
     return await _resolve_membership_claims(db, user_id=user.id, requested_tenant_id=requested_tenant_id)
 
 
-def _legacy_user_stmt(identifier: str):
-    # `identifier` (email) matches exactly, unchanged -- `username` matches
-    # case-insensitively, mirroring Core's own get_by_identifier so an
-    # account migrated from Core keeps logging in the same way it always
-    # did there, by either email or username. Global (tenant_id IS NULL)
-    # rows only: a tenant-scoped account is never reachable without naming
-    # its tenant (and the same username may exist in several tenants).
-    return select(User).where(
-        User.tenant_id.is_(None),
-        or_(User.identifier == identifier, func.lower(User.username) == identifier.strip().lower()),
+def login_user_stmt(identifier: str):
+    """The one account a typed login name belongs to, ignoring case and outer spaces. The login name is the USERNAME
+    (platform-wide unique) of any account; a legacy global account may still be reached by its identifier too. The
+    identifier (e-mail) of an account with an organisation is never a login name, and the organisation is never taken
+    from the request: the account carries it. One row at most: where a username equals a global account's
+    identifier (older data only; new ones are refused) the identifier wins."""
+    name = func.lower(identifier.strip())
+    by_identifier = and_(User.tenant_id.is_(None), func.lower(User.identifier) == name)
+    stmt = (
+        select(User)
+        .where(or_(User.username_normalized == func.lower(func.btrim(identifier)), by_identifier))
+        .order_by(by_identifier.desc())
+        .limit(1)
     )
-
-
-async def find_tenant_user(db: AsyncSession, *, tenant_id: uuid.UUID, identifier: str) -> User | None:
-    """The tenant-scoped account in `tenant_id` whose identifier or
-    username matches (both normalized). Never looks outside that tenant."""
-    norm = normalize_identifier(identifier)
-    rows = (
-        await db.execute(
-            select(User).where(
-                User.tenant_id == tenant_id,
-                or_(User.identifier == norm, User.username_normalized == norm),
-            )
-        )
-    ).scalars().all()
-    # Creation refuses an identifier/username that collides with either
-    # column of another account in the same tenant; prefer the identifier
-    # match anyway in case older rows overlap.
-    for row in rows:
-        if row.identifier == norm:
-            return row
-    return rows[0] if rows else None
+    if not settings.tenant_scoped_identity_enabled:
+        stmt = stmt.where(User.tenant_id.is_(None))
+    return stmt
 
 
 async def login(
@@ -200,16 +185,12 @@ async def login(
     user_agent: str | None = None, ip_address: str | None = None,
     redis: Redis | None = None,
 ) -> tuple[str, str]:
-    """`tenant` (hospital code / tenant slug, or tenant UUID) is honoured
-    only with TENANT_SCOPED_IDENTITY_MODE=on; with the mode off this
-    function behaves exactly as before the setting existed.
-
-    With a tenant: the account is resolved inside that tenant only. A
-    tenant-scoped account wins; if none matches, a GLOBAL legacy account
-    may still sign in, bound to that tenant through its active membership
-    (so a hospital login page that starts sending its code does not lock
-    out not-yet-migrated staff). Without a tenant: global accounts only --
-    a tenant-scoped account cannot be reached."""
+    """The account is found by its login name alone (see login_user_stmt). `tenant` (hospital code / tenant slug,
+    or tenant UUID) never selects an account; it is only a check, honoured with TENANT_SCOPED_IDENTITY_MODE=on: an
+    account of an organisation signs in only if the code names ITS organisation, and a legacy global account is
+    bound to the named tenant through its active membership (so an older hospital page that sends its code does not
+    lock out staff not yet moved). Without it the account's own tenant applies. Transitional: it goes with the
+    legacy global accounts."""
     if tenant is not None and tenant.strip() and settings.tenant_scoped_identity_enabled:
         return await _login_in_tenant(
             db, identifier=identifier, password=password, tenant=tenant,
@@ -217,13 +198,11 @@ async def login(
             redis=redis,
         )
 
-    failure_key = _account_failure_key(None, identifier)
+    user = (await db.execute(login_user_stmt(identifier))).scalar_one_or_none()
+    failure_key = _account_failure_key(None, identifier, user)
     if await _account_failures(redis, failure_key) >= settings.LOGIN_ACCOUNT_FAILURE_LIMIT:
         logger.info("login.failed", identifier=identifier, reason="account_throttled")
         raise AccountLoginThrottledError("Too many failed login attempts; try again later")
-
-    result = await db.execute(_legacy_user_stmt(identifier))
-    user = result.scalar_one_or_none()
 
     # Constant-work password check regardless of whether `user` exists --
     # closes the timing side-channel found in the prior Core audit.
@@ -240,9 +219,9 @@ async def login(
         logger.info("login.failed", identifier=identifier, reason="inactive")
         raise AuthenticationError("Account is deactivated")
 
-    membership_claims = await _resolve_membership_claims(
-        db, user_id=user.id, requested_tenant_id=tenant_id,
-    )
+    await _clear_account_failures(redis, failure_key)
+    # An account of an organisation always carries it; a legacy global account's tenant comes from its memberships.
+    membership_claims = await _claims_for_user(db, user=user, requested_tenant_id=tenant_id)
     access_token, _ = create_access_token(user_id=user.id, **(membership_claims or {}))
 
     refresh_row = RefreshToken(
@@ -279,7 +258,12 @@ async def _issue_pair(
     return access_token, refresh_token
 
 
-def _account_failure_key(tenant_id: uuid.UUID | None, identifier: str) -> str:
+def _account_failure_key(tenant_id: uuid.UUID | None, identifier: str, user: User | None) -> str:
+    """One counter per account, whichever of its login names was typed. A name
+    that matches no account is counted by itself, so it is throttled the same
+    way and the answer does not show whether the account exists."""
+    if user is not None:
+        return f"rate_limit:login-account:user:{user.id}"
     digest = hashlib.sha256(normalize_identifier(identifier).encode()).hexdigest()[:32]
     return f"rate_limit:login-account:{tenant_id or 'unknown'}:{digest}"
 
@@ -305,6 +289,15 @@ async def _record_account_failure(redis: Redis | None, key: str) -> None:
         logger.warning("login.account_limit_unavailable")
 
 
+async def _clear_account_failures(redis: Redis | None, key: str) -> None:
+    if redis is None:
+        return
+    try:
+        await redis.delete(key)
+    except RedisError:
+        logger.warning("login.account_limit_unavailable")
+
+
 async def _login_in_tenant(
     db: AsyncSession, *, identifier: str, password: str, tenant: str,
     requested_tenant_id: uuid.UUID | None,
@@ -312,17 +305,17 @@ async def _login_in_tenant(
     redis: Redis | None = None,
 ) -> tuple[str, str]:
     resolved = await resolve_tenant_ref(db, tenant)
+    user: User | None = None
+    if resolved is not None and (requested_tenant_id is None or requested_tenant_id == resolved):
+        user = (await db.execute(login_user_stmt(identifier))).scalar_one_or_none()
+        if user is not None and user.tenant_id is not None and user.tenant_id != resolved:
+            user = None  # a code naming another organisation does not find this account
     # Unknown hospital codes share one counter per identifier, so the
     # answer for a wrong code and a wrong password stays the same.
-    failure_key = _account_failure_key(resolved, identifier)
+    failure_key = _account_failure_key(resolved, identifier, user)
     if await _account_failures(redis, failure_key) >= settings.LOGIN_ACCOUNT_FAILURE_LIMIT:
         logger.info("login.failed", identifier=identifier, reason="account_throttled", tenant_scoped=True)
         raise AccountLoginThrottledError("Too many failed login attempts; try again later")
-    user: User | None = None
-    if resolved is not None and (requested_tenant_id is None or requested_tenant_id == resolved):
-        user = await find_tenant_user(db, tenant_id=resolved, identifier=identifier)
-        if user is None:
-            user = (await db.execute(_legacy_user_stmt(identifier))).scalar_one_or_none()
 
     # Same constant-work password check as the legacy path, whether or not
     # the tenant or the account exists.
@@ -349,11 +342,7 @@ async def _login_in_tenant(
         db, user=user, claims=claims, user_agent=user_agent, ip_address=ip_address,
         bound_tenant_id=resolved,
     )
-    if redis is not None:
-        try:
-            await redis.delete(failure_key)
-        except RedisError:
-            logger.warning("login.account_limit_unavailable")
+    await _clear_account_failures(redis, failure_key)
     logger.info(
         "login.success", user_id=str(user.id), tenant_id=str(resolved),
         account_kind="tenant" if user.tenant_id is not None else "global",
