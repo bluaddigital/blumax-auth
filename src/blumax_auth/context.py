@@ -32,6 +32,8 @@ class ModuleAccess:
     permissions: frozenset[str] = frozenset()
     facility_ids: frozenset[uuid.UUID] | None = frozenset()
     version: str | int | None = None
+    #: 0.8.0: the clinician record this person is (module's own link), so own-patient rules work for Auth tokens.
+    provider_id: uuid.UUID | None = None
 
 
 @dataclass(frozen=True)
@@ -127,14 +129,15 @@ class AuthContext:
         (`access.facility_ids`), narrowed to `active_facility_id` when given -- which must lie inside that scope, else
         the narrowing is refused with ValueError (never silently widened)."""
         facilities = access.facility_ids
+        extra = {"provider_id": access.provider_id} if access.provider_id is not None else {}
         if active_facility_id is not None:
             if facilities is not None and active_facility_id not in facilities:
                 raise ValueError("active facility is outside the module's facility grant")
             return replace(
                 self, module_access=access, facility_ids=frozenset({active_facility_id}),
-                assigned_facility_ids=facilities, active_facility_id=active_facility_id,
+                assigned_facility_ids=facilities, active_facility_id=active_facility_id, **extra,
             )
-        return replace(self, module_access=access, facility_ids=facilities, assigned_facility_ids=facilities)
+        return replace(self, module_access=access, facility_ids=facilities, assigned_facility_ids=facilities, **extra)
 
     @property
     def is_delegated(self) -> bool:

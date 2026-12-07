@@ -106,7 +106,7 @@ def test_negative_settings_are_refused(bad):
 
 
 def test_version_matches_pyproject():
-    assert blumax_auth.__version__ == "0.7.0"
+    assert blumax_auth.__version__ == "0.8.0"
 
 
 # ─── C3: retry once on NO answer ──────────────────────────────────────────────
