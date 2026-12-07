@@ -21,6 +21,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
+from app.core.password_rules import PasswordRejected
 from app.core.security import hash_password_async
 from app.core.session_revocation import revoke_user_sessions
 from app.models.invitation import Invitation
@@ -28,7 +29,7 @@ from app.models.outbox import OutboxEvent, ProcessedEvent
 from app.models.service_account import ServiceAccount
 from app.models.tenant_namespace import TenantNamespace, normalize_slug
 from app.models.user import User, normalize_identifier
-from app.services import records, session_service
+from app.services import mfa_service, records, session_service
 from app.services.identity_service import (
     DuplicateIdentifierError,
     IdentityError,
@@ -218,8 +219,6 @@ async def reissue(db: AsyncSession, *, tenant_id: uuid.UUID, user_id: uuid.UUID,
 
 
 async def accept(db: AsyncSession, redis: Redis, *, token: str, password: str) -> None:
-    if len(password) < settings.PASSWORD_MIN_LENGTH:
-        raise WeakPassword(f"password must be at least {settings.PASSWORD_MIN_LENGTH} characters")
     now = datetime.now(UTC)
     row = (
         await db.execute(select(Invitation).where(Invitation.token_hash == _token_hash(token)).with_for_update())
@@ -230,6 +229,10 @@ async def accept(db: AsyncSession, redis: Redis, *, token: str, password: str) -
     tenant = await db.get(TenantNamespace, row.tenant_id)
     if user is None or not user.is_active or user.tenant_id != row.tenant_id or tenant is None or tenant.status != "active":
         raise InvalidInvitation("Invalid or expired invitation")
+    try:
+        await mfa_service.require_acceptable_password(db, user, password)
+    except PasswordRejected as exc:
+        raise WeakPassword(str(exc)) from exc  # the invitation stays usable
 
     user.hashed_password = await hash_password_async(password)
     row.accepted_at = now

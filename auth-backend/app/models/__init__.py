@@ -1,4 +1,5 @@
 from app.models.invitation import Invitation
+from app.models.mfa import MfaFactor, RecoveryCode
 from app.models.outbox import OutboxEvent, ProcessedEvent
 from app.models.refresh_token import RefreshToken
 from app.models.security_event import SecurityEvent
@@ -10,6 +11,17 @@ from app.models.tenant_namespace import TenantNamespace
 from app.models.user import User
 
 __all__ = [
-    "AuthSession", "Invitation", "OutboxEvent", "ProcessedEvent", "RefreshToken", "SecurityEvent",
-    "ServiceAccount", "ServiceAccountGrant", "TenantMembership", "TenantNamespace", "User",
+    "AuthSession",
+    "Invitation",
+    "MfaFactor",
+    "OutboxEvent",
+    "ProcessedEvent",
+    "RecoveryCode",
+    "RefreshToken",
+    "SecurityEvent",
+    "ServiceAccount",
+    "ServiceAccountGrant",
+    "TenantMembership",
+    "TenantNamespace",
+    "User",
 ]

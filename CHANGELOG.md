@@ -2,6 +2,32 @@
 
 Started with 0.5.2; earlier releases are described in their tag commits (`git log v0.5.1`).
 
+## auth-backend: password rules, second factor, service secret rotation (unreleased)
+
+Service only. Contains migration `012` (adds only). **Rolling the application back after people have set up a second
+factor turns it off for them**, because older code does not ask for it.
+
+- **Second factor: authenticator app (TOTP) with ten one-time recovery codes.** `GET /auth/mfa`, `POST /auth/mfa/totp`,
+  `.../totp/confirm`, `.../recovery-codes`, `.../remove`; changes need the password again and are capped at 20 an hour. Sign-in of such an account
+  answers **403 `SECOND_FACTOR_REQUIRED`** with a `challenge`, finished at `POST /auth/login/mfa`. No application has
+  a screen for this yet. Secrets are encrypted with the key in `MFA_SECRET_KEY_FILE`; without the file nobody can set
+  one up. Nobody is required to have one yet.
+- A second factor belongs to **one account**, which belongs to one organisation: the same person's accounts in other
+  organisations have their own (or none), and nothing links them.
+- **No way round it:** tokens minted on Core's word and service-issued sign-in codes are refused for such an account.
+  It protects only sign-ins made through Auth; Core's own sign-in is unaffected.
+- **Lost device:** `DELETE /admin/tenants/{tenant_id}/users/{user_id}/second-factor` (control plane) or
+  `DELETE /admin/identities/{id}/second-factor` (identity administrator). Ends every session.
+- **New passwords of tenant accounts** need 15 characters (8 with a second factor), at most 128 (72 bytes while hashes
+  are bcrypt), and may not be an obvious one. No list of leaked passwords is shipped (`PASSWORD_BLOCKLIST_FILE`).
+  Older global accounts keep the 8-character rule until `PASSWORD_STRICT_FOR_GLOBAL` is on. A refused password does
+  not use up a reset code or invitation.
+- **Argon2id** can be switched on with `PASSWORD_HASH_SCHEME=argon2id` (default stays bcrypt). Both are verified;
+  tenant accounts are re-hashed at their next sign-in. Switch only once no rollback target lacks this release.
+- **Service accounts:** `rotate-secret --overlap-hours N --expires-days D` keeps the old secret working during a
+  switch-over and can give the new one an end date.
+- Not in this release: passkeys, a "second factor required" policy, e-mail delivery.
+
 ## auth-backend: sessions, security record, tenant provisioning (unreleased)
 
 Service only. Contains migration `011` (adds only; older code runs on the new schema).

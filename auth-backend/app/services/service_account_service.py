@@ -47,6 +47,14 @@ async def _authenticate(db: AsyncSession, *, client_id: str, client_secret: str)
     secret_ok = await verify_password_constant_time_async(
         client_secret, account.client_secret_hash if account is not None else None
     )
+    now = datetime.now(UTC)
+    if secret_ok and account.secret_expires_at is not None and account.secret_expires_at <= now:
+        secret_ok = False
+    if (
+        not secret_ok and account is not None and account.previous_secret_hash is not None
+        and account.previous_secret_expires_at is not None and account.previous_secret_expires_at > now
+    ):
+        secret_ok = await verify_password_constant_time_async(client_secret, account.previous_secret_hash)
 
     if account is None or not secret_ok:
         logger.info("service_token.failed", client_id=client_id, reason="invalid_credentials")

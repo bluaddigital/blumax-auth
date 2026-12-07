@@ -72,6 +72,10 @@ class ServiceAccount(Base):
     name: Mapped[str] = mapped_column(String(100), unique=True, nullable=False, index=True)
     client_id: Mapped[str] = mapped_column(String(100), unique=True, nullable=False, index=True)
     client_secret_hash: Mapped[str] = mapped_column(String(255), nullable=False)
+    secret_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    # The secret being replaced keeps working until this time, so a caller can be switched without an outage.
+    previous_secret_hash: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    previous_secret_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
 
     destination_app: Mapped[str | None] = mapped_column(String(50), nullable=True)

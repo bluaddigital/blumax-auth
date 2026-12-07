@@ -32,6 +32,7 @@ import asyncio
 import secrets
 import sys
 import uuid
+from datetime import UTC, datetime, timedelta
 
 from sqlalchemy import select
 
@@ -76,6 +77,16 @@ async def create(args: argparse.Namespace) -> None:
         print(f"  may_provision_tenants: {account.may_provision_tenants}")
 
 
+def replace_secret(account: ServiceAccount, new_hash: str, overlap_hours: int, expires_days: int | None) -> None:
+    """The new secret takes over; the old one keeps working for `overlap_hours` (0 = stops now)."""
+    now = datetime.now(UTC)
+    keep = overlap_hours > 0
+    account.previous_secret_hash = account.client_secret_hash if keep else None
+    account.previous_secret_expires_at = now + timedelta(hours=overlap_hours) if keep else None
+    account.client_secret_hash = new_hash
+    account.secret_expires_at = now + timedelta(days=expires_days) if expires_days else None
+
+
 async def rotate_secret(args: argparse.Namespace) -> None:
     async with AsyncSessionLocal() as db:
         result = await db.execute(select(ServiceAccount).where(ServiceAccount.name == args.name))
@@ -85,7 +96,7 @@ async def rotate_secret(args: argparse.Namespace) -> None:
             raise SystemExit(1)
 
         client_secret = secrets.token_urlsafe(32)
-        account.client_secret_hash = hash_password(client_secret)
+        replace_secret(account, hash_password(client_secret), args.overlap_hours, args.expires_days)
         await db.commit()
 
         print(f"rotated secret for: {account.name}")
@@ -108,6 +119,8 @@ def main() -> None:
 
     rotate_p = sub.add_parser("rotate-secret")
     rotate_p.add_argument("--name", required=True)
+    rotate_p.add_argument("--overlap-hours", type=int, default=0, help="how long the old secret still works")
+    rotate_p.add_argument("--expires-days", type=int, default=None, help="when the new secret stops working")
 
     args = parser.parse_args()
     if args.command == "create":
