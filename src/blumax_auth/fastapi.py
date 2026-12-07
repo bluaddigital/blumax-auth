@@ -194,6 +194,10 @@ async def require_auth(
         raise MissingCredentials()
 
     ctx = await _verifier.verify(credentials.credentials)
+    # 0.8.0: a module that registered its own authorizer resolves a BluMax Auth token against its own tables here.
+    from blumax_auth import module_hook  # noqa: PLC0415 - avoids an import cycle
+
+    ctx = await module_hook.resolve_context(ctx)
     # Stash so handlers and logging can reach it without re-verifying.
     request.state.auth = ctx
     return ctx

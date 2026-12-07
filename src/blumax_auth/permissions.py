@@ -161,6 +161,7 @@ import httpx
 from fastapi import Depends, Request
 from fastapi.security import HTTPAuthorizationCredentials
 
+from blumax_auth import module_hook as _module_hook
 from blumax_auth.context import AuthContext
 from blumax_auth.errors import AuthError, Forbidden, InvalidToken, MissingCredentials
 from blumax_auth.fastapi import _bearer, require_tenant
@@ -734,7 +735,7 @@ def require_permission(code: str, *, mode: Mode = "enforce", admin: bool = False
             raise MissingCredentials()
 
         checker = _checker
-        if checker is None:
+        if checker is None and _module_hook.module_authorizer() is None:
             if mode == "warn":
                 _emit(request, ctx, code, decision="check_failed", reason="not_configured", cached=False)
                 return ctx
@@ -803,16 +804,32 @@ async def check_permission(ctx: AuthContext, token: str, code: str, *, admin: bo
     if ctx.is_platform_admin:
         return True
     checker = _checker
-    if checker is None:
+    if checker is None and _module_hook.module_authorizer() is None:
         raise RuntimeError("blumax_auth.configure_permissions() has not been called")
     allowed, _ = await _decide(checker, ctx, token, code, admin=admin, route=None)
     return allowed
 
 
 async def _decide(
-    checker: _Checker, ctx: AuthContext, token: str, code: str, *, admin: bool, route: str | None,
+    checker: _Checker | None, ctx: AuthContext, token: str, code: str, *, admin: bool, route: str | None,
 ) -> tuple[bool, _Answer]:
     """(allowed, how it was decided). With local_mode "off" this is exactly `code in Core's answer`."""
+    module_hook = _module_hook
+    decided, compare_local = await module_hook.decide(ctx, code, lambda: None)
+    if decided is not None:  # the module's own tables decide (BluMax Auth token, or source=local): Core is not asked
+        return decided, _Answer(codes=frozenset(), cached=True, source="module")
+    if checker is None:
+        raise RuntimeError("blumax_auth.configure_permissions() has not been called")
+    if compare_local is not None:
+        allowed, answer = await _decide_core(checker, ctx, token, code, admin=admin, route=route)
+        module_hook.note_compare(ctx, code, allowed, compare_local)
+        return allowed, answer
+    return await _decide_core(checker, ctx, token, code, admin=admin, route=route)
+
+
+async def _decide_core(
+    checker: _Checker, ctx: AuthContext, token: str, code: str, *, admin: bool, route: str | None,
+) -> tuple[bool, _Answer]:
     local = checker.local
     if local is None or checker.local_mode == "off":
         answer = await _granted(checker, ctx, token, admin=admin)

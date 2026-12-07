@@ -2,6 +2,20 @@
 
 Started with 0.5.2; earlier releases are described in their tag commits (`git log v0.5.1`).
 
+## blumax-auth library 0.8.0: one-line wiring of module-owned authorisation (unreleased)
+
+Additive; a service that does not call `configure_module_authorizer` behaves exactly as on 0.7.0.
+
+- `blumax_auth.configure_module_authorizer(authorizer, source=<"core"|"compare"|"local" or a callable>)` registers a
+  module's `LocalAuthorizer` once. Then, without touching any route: a BluMax Auth token is resolved against the module's own
+  tables inside `require_auth` (no active membership -> 403; module DB down -> 503; the module's facility scope and
+  provider link are attached), and `require_permission` / `check_permission` are answered from the module's tables for an
+  Auth token always, and for a Core token by `source`: `core` (Core's answer, default), `compare` (Core's answer stands,
+  differences counted/logged), `local` (the module's answer; Core is not asked). A service using only Auth tokens need not
+  call `configure_permissions`.
+- `ModuleAccess.provider_id` (optional): the clinician record the person is; `with_module_access` sets `AuthContext.provider_id`.
+- Service tokens and platform administrators keep their existing paths.
+
 ## blumax-auth library 0.7.0: BluMax Auth tokens and module-owned authorisation (unreleased)
 
 Additive. A service that changes nothing behaves exactly as on 0.6.5 (Core profile is the default; every new
