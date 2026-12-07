@@ -84,7 +84,7 @@ async def get_tenant(db: AsyncSession, tenant_id: uuid.UUID) -> TenantNamespace:
 
 async def save_tenant(
     db: AsyncSession, *, tenant_id: uuid.UUID, code: str, name: str, status: str, version: int,
-    caller: ServiceAccount,
+    caller: ServiceAccount, require_second_factor: bool | None = None,
 ) -> TenantNamespace:
     """Create or replace one directory entry. `version` is the writer's: an older one is refused, the same one with
     the same content changes nothing."""
@@ -98,7 +98,9 @@ async def save_tenant(
         if version < row.source_version:
             raise ProvisioningConflict("a newer version of this tenant is already stored")
         if version == row.source_version:
-            if (row.slug, row.name, row.status) == (code, name, status):
+            if (row.slug, row.name, row.status) == (code, name, status) and (
+                require_second_factor is None or require_second_factor == row.require_second_factor
+            ):
                 return row
             raise ProvisioningConflict("this version is already stored with different content")
     owner = (
@@ -110,6 +112,8 @@ async def save_tenant(
         row = TenantNamespace(tenant_id=tenant_id, slug=code)
         db.add(row)
     row.slug, row.name, row.status, row.source_version = code, name, status, version
+    if require_second_factor is not None:
+        row.require_second_factor = require_second_factor
     records.record(
         db, "tenant_saved", tenant_id=tenant_id, actor_type="service", actor_id=caller.id,
         status=status, version=version,
@@ -183,6 +187,8 @@ async def invite(
         id=uuid.uuid4(), tenant_id=tenant_id, identifier=address,
         username=username.strip(), username_normalized=short,
         hashed_password=None, is_active=True,
+        # The first administrator of an organisation must use a second factor from the first sign-in.
+        second_factor_required=bool(first_administrator),
     )
     db.add(user)
     try:
@@ -218,6 +224,26 @@ async def reissue(db: AsyncSession, *, tenant_id: uuid.UUID, user_id: uuid.UUID,
     return Issued(user_id=user_id, token=token, expires_at=expires_at)
 
 
+async def set_second_factor_required(
+    db: AsyncSession, *, tenant_id: uuid.UUID, user_id: uuid.UUID, required: bool, caller: ServiceAccount,
+) -> User:
+    """Requires (or stops requiring) a second factor of one account of THIS tenant, e.g. every administrator. Turning
+    it on does not end sessions; the account sets one up at its next sign-in."""
+    user = await db.get(User, user_id, with_for_update=True, populate_existing=True)
+    if user is None or user.tenant_id != tenant_id:
+        raise NotFound("no such account in this tenant")
+    if user.second_factor_required != required:
+        user.second_factor_required = required
+        records.record(
+            db, "second_factor_requirement_changed", user=user, actor_type="service", actor_id=caller.id,
+            required=required,
+        )
+        await db.flush()
+        await records.account_event(db, "account.second_factor_changed", user.id)
+    await db.commit()
+    return user
+
+
 async def accept(db: AsyncSession, redis: Redis, *, token: str, password: str) -> None:
     now = datetime.now(UTC)
     row = (
@@ -251,5 +277,5 @@ async def accept(db: AsyncSession, redis: Redis, *, token: str, password: str) -
 __all__ = [
     "DuplicateIdentifierError", "InvalidInvitation", "Issued", "NotFound", "ProvisioningConflict",
     "ProvisioningError", "TenantScopedIdentityDisabledError", "WeakPassword", "accept", "get_tenant", "invite",
-    "reissue", "save_tenant",
+    "reissue", "save_tenant", "set_second_factor_required",
 ]

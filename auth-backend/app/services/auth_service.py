@@ -64,6 +64,11 @@ class SecondFactorRequired(Exception):
         super().__init__("A second factor is required")
 
 
+class SecondFactorEnrolmentRequired(AuthenticationError):
+    """The account must use a second factor and has not set one up. The password was right; it is finished on the
+    sign-in page that enrols one (OpenID sign-in). Never turned into a sign-in without one."""
+
+
 class SecondFactorUnreachable(Exception):
     """Redis cannot hold the half-finished sign-in. Never treated as 'no second factor needed'."""
 
@@ -174,11 +179,16 @@ async def _tenant_scoped_claims(
 async def _claims_for_user(
     db: AsyncSession, *, user: User, requested_tenant_id: uuid.UUID | None,
 ) -> dict | None:
+    if user.is_platform_admin:
+        # A platform-level scope: no organisation, no membership, and no way to ask for one.
+        if requested_tenant_id is not None:
+            raise AuthenticationError("No active membership for the requested tenant")
+        return {"platform_admin": True}
     if user.tenant_id is not None:
         claims = await _tenant_scoped_claims(db, user=user, requested_tenant_id=requested_tenant_id)
     else:
         claims = await _resolve_membership_claims(db, user_id=user.id, requested_tenant_id=requested_tenant_id)
-    if claims is not None:
+    if claims is not None and not user.is_platform_admin:
         await require_open_tenant(db, claims["tenant_id"])
     return claims
 
@@ -229,6 +239,9 @@ async def _stop_for_second_factor(
 ) -> None:
     """Raises SecondFactorRequired for an account that has one; returns for one that has none."""
     if not await mfa_service.has_second_factor(db, user.id):
+        if await mfa_service.second_factor_required(db, user):
+            await db.commit()  # keeps a re-hashed password
+            raise SecondFactorEnrolmentRequired("A second factor must be set up for this account")
         return
     if redis is None:
         raise SecondFactorUnreachable()
@@ -324,6 +337,11 @@ class Verified:
     user: User
     claims: dict | None
     failure_key: str
+
+
+def client_accepts(client: OAuthClient, user: User) -> bool:
+    """A platform client takes platform administrators only; a tenant client takes everyone else."""
+    return (client.kind == "platform") == bool(user.is_platform_admin)
 
 
 async def claims_for_sign_in(db: AsyncSession, *, user: User) -> dict | None:
@@ -587,7 +605,7 @@ async def mint_for_verified_identity(
         raise AuthenticationError("No such user")
     if not user.is_active:
         raise AuthenticationError("Account is deactivated")
-    if await mfa_service.has_second_factor(db, user.id):
+    if await mfa_service.has_second_factor(db, user.id) or await mfa_service.second_factor_required(db, user):
         # Core checked a password only. Minting here would walk round the second factor.
         raise AuthenticationError("This account signs in with a second factor")
 
@@ -725,6 +743,17 @@ async def refresh(
         logger.info("refresh.failed", reason="session_revoked", user_id=str(row.user_id), jti=str(token_id))
         raise AuthenticationError("Session has been revoked")
 
+    if await mfa_service.second_factor_required(db, user):
+        # A requirement set after this sign-in is honoured at the next refresh: a session that did not use a second
+        # factor ends here, and the person signs in again (the sign-in page then makes them set one up).
+        session_amr = set()
+        if row.session_id is not None:
+            held = await db.get(AuthSession, row.session_id)
+            session_amr = set(held.amr) if held is not None else set()
+        if not {"otp", "rc"} & session_amr:
+            logger.info("refresh.failed", reason="second_factor_required", jti=str(token_id))
+            raise AuthenticationError("A second factor is required: sign in again")
+
     session = None
     if row.session_id is not None:
         session = await db.get(AuthSession, row.session_id, populate_existing=True)
@@ -744,6 +773,9 @@ async def refresh(
         if client is None or client.status != "active":
             logger.info("refresh.failed", reason="client_disabled", jti=str(token_id))
             raise AuthenticationError("Invalid refresh token")
+    if client is not None and not client_accepts(client, user):
+        logger.warning("refresh.failed", reason="client_kind_mismatch", jti=str(token_id))
+        raise AuthenticationError("Invalid refresh token")
     if client_id is not None and session.client_id != client_id:
         logger.warning("refresh.failed", reason="client_mismatch", jti=str(token_id))
         raise AuthenticationError("Invalid refresh token")

@@ -12,7 +12,7 @@ from __future__ import annotations
 import uuid
 from datetime import datetime
 
-from sqlalchemy import BigInteger, CheckConstraint, DateTime, String, func, text
+from sqlalchemy import BigInteger, Boolean, CheckConstraint, DateTime, String, func, text
 from sqlalchemy.dialects.postgresql import UUID as PGUUID
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -35,6 +35,10 @@ class TenantNamespace(Base):
     name: Mapped[str | None] = mapped_column(String(255), nullable=True)
     # Only an `active` tenant's accounts can sign in or refresh.
     status: Mapped[str] = mapped_column(String(16), nullable=False, default="active", server_default="active")
+    # Policy of the organisation: every account of it needs a second factor.
+    require_second_factor: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=text("false"),
+    )
     # The writer's version; an older one never overwrites a newer one. 0 = never provisioned.
     source_version: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0, server_default=text("0"))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())

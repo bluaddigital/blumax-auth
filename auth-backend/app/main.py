@@ -29,6 +29,7 @@ from app.core import mfa_keys
 from app.core.config import settings
 from app.core.database import AsyncSessionLocal
 from app.core.log_safety import exception_processor, redact_sensitive_keys
+from app.core.oidc_cors import OidcCorsMiddleware
 from app.core.request_context import CallerContextMiddleware
 from app.services import event_publisher, session_cleanup
 
@@ -99,6 +100,9 @@ def create_app() -> FastAPI:
             allow_methods=["*"],
             allow_headers=["*"],
         )
+
+    # Added after the fixed-list middleware so it runs first: the products' browsers on the three public OIDC endpoints.
+    app.add_middleware(OidcCorsMiddleware)
 
     app.include_router(router)
     app.include_router(jwks_router)

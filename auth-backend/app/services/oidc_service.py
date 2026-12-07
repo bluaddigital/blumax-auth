@@ -12,6 +12,7 @@ import hashlib
 import json
 import re
 import secrets
+import time
 import uuid
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -25,9 +26,10 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
 from app.core.keys import signing_keys
+from app.core.session_revocation import is_session_revoked
 from app.models.oauth_client import OAuthClient
 from app.models.user import User
-from app.services import auth_service
+from app.services import auth_service, mfa_service
 
 logger = structlog.get_logger(__name__)
 
@@ -93,9 +95,10 @@ def _txn_key(txn_id: str) -> str:
 
 
 async def begin(
-    db: AsyncSession, redis: Redis, *, client_id: str, redirect_uri: str, response_type: str, scope: str,
+    db: AsyncSession, *, client_id: str, redirect_uri: str, response_type: str, scope: str,
     state: str | None, nonce: str | None, code_challenge: str, code_challenge_method: str,
 ) -> tuple[Transaction, OAuthClient]:
+    """Checks the request. Nothing is stored: see store_transaction."""
     client = await get_client(db, client_id)
     if client is None:
         raise UnsafeRequest("unknown client")
@@ -114,13 +117,15 @@ async def begin(
         id=secrets.token_urlsafe(32), client_id=client.client_id, redirect_uri=redirect_uri, state=state,
         nonce=nonce, code_challenge=code_challenge, browser=secrets.token_urlsafe(32),
     )
+    return txn, client
+
+
+async def store_transaction(redis: Redis, txn: Transaction) -> None:
+    """Kept only when a page is going to be shown; a request answered from the sign-in session never needs one."""
     try:
-        await redis.set(
-            _txn_key(txn.id), json.dumps(txn.__dict__), ex=settings.OIDC_TRANSACTION_TTL_SECONDS,
-        )
+        await redis.set(_txn_key(txn.id), json.dumps(txn.__dict__), ex=settings.OIDC_TRANSACTION_TTL_SECONDS)
     except RedisError as exc:
         raise OidcUnavailable() from exc
-    return txn, client
 
 
 async def load_transaction(redis: Redis, txn_id: str, browser: str | None) -> Transaction | None:
@@ -144,6 +149,136 @@ async def drop_transaction(redis: Redis, txn_id: str) -> None:
         pass  # expires by itself
 
 
+# ── enrolment ticket (a required second factor set up during sign-in) ─────────
+
+def _ticket_key(ticket: str) -> str:
+    return f"oidc_enrol:{hashlib.sha256(ticket.encode()).hexdigest()}"
+
+
+async def start_ticket(redis: Redis, txn: Transaction, user: User) -> str:
+    """Proof that this browser's sign-in has just verified this account's password; lets it set up a second factor."""
+    ticket = secrets.token_urlsafe(32)
+    try:
+        await redis.set(
+            _ticket_key(ticket), json.dumps({"user": str(user.id), "txn": txn.id, "stage": "pending"}),
+            ex=settings.OIDC_TRANSACTION_TTL_SECONDS,
+        )
+    except RedisError as exc:
+        raise OidcUnavailable() from exc
+    return ticket
+
+
+async def load_ticket(redis: Redis, ticket: str, txn: Transaction, *, stage: str, count_try: bool) -> uuid.UUID | None:
+    """The account of a ticket made for THIS transaction and at this stage. Wrong codes use up tries."""
+    try:
+        raw = await redis.get(_ticket_key(ticket)) if ticket else None
+        if raw is None:
+            return None
+        state = json.loads(raw)
+        if state["txn"] != txn.id or state["stage"] != stage:
+            return None
+        if count_try:
+            tries = await redis.incr(_ticket_key(ticket) + ":tries")
+            await redis.expire(_ticket_key(ticket) + ":tries", settings.OIDC_TRANSACTION_TTL_SECONDS)
+            if tries > settings.MFA_CHALLENGE_MAX_ATTEMPTS:
+                await redis.delete(_ticket_key(ticket))
+                return None
+    except RedisError as exc:
+        raise OidcUnavailable() from exc
+    return uuid.UUID(state["user"])
+
+
+async def advance_ticket(redis: Redis, ticket: str) -> None:
+    try:
+        raw = await redis.get(_ticket_key(ticket))
+        if raw is not None:
+            state = json.loads(raw)
+            state["stage"] = "confirmed"
+            await redis.set(_ticket_key(ticket), json.dumps(state), ex=settings.OIDC_TRANSACTION_TTL_SECONDS)
+    except RedisError as exc:
+        raise OidcUnavailable() from exc
+
+
+async def use_ticket(redis: Redis, ticket: str) -> None:
+    try:
+        await redis.delete(_ticket_key(ticket), _ticket_key(ticket) + ":tries")
+    except RedisError:
+        pass  # expires by itself
+
+
+# ── single sign-on session ────────────────────────────────────────────────────
+
+def _sso_key(token: str) -> str:
+    return f"oidc_sso:{hashlib.sha256(token.encode()).hexdigest()}"
+
+
+async def start_sso(
+    redis: Redis, *, user: User, amr: list[str], auth_time: int, claims: dict | None, bound: uuid.UUID | None,
+    replacing: str | None,
+) -> str:
+    """The browser's sign-in session. Holds who signed in, how and when (the answers a later code repeats), never a
+    password, token or role. A new sign-in replaces the browser's earlier one."""
+    token = secrets.token_urlsafe(32)
+    payload = {
+        "user": str(user.id), "amr": list(amr), "auth_time": auth_time, "created": time.time(),
+        "tenant": str(claims["tenant_id"]) if claims and claims.get("tenant_id") else None,
+        "bound": str(bound) if bound else None,
+    }
+    try:
+        await redis.set(_sso_key(token), json.dumps(payload), ex=settings.OIDC_SSO_TTL_SECONDS)
+        if replacing:
+            await redis.delete(_sso_key(replacing))
+    except RedisError as exc:
+        raise OidcUnavailable() from exc
+    return token
+
+
+async def end_sso(redis: Redis, token: str) -> dict | None:
+    """Ends the sign-in session; returns what it held (None if there was none)."""
+    try:
+        raw = await redis.getdel(_sso_key(token)) if token else None
+    except RedisError:
+        return None  # expires by itself; the caller still clears the cookie
+    return json.loads(raw) if raw else None
+
+
+async def peek_sso(redis: Redis, token: str | None) -> dict | None:
+    if not token:
+        return None
+    try:
+        raw = await redis.get(_sso_key(token))
+    except RedisError:
+        return None  # an unreadable session is never a reason to sign anyone in
+    return json.loads(raw) if raw else None
+
+
+async def continue_from_sso(
+    db: AsyncSession, redis: Redis, txn: Transaction, client: OAuthClient, token: str | None,
+) -> str | None:
+    """A code for this request from the browser's sign-in session, or None when the person must sign in. Every check a
+    sign-in makes is made again now: the account is active and may use this client, the second factor the account
+    must have was given, nothing ended the account's sessions since, and the organisation is still in good standing."""
+    held = await peek_sso(redis, token)
+    if held is None:
+        return None
+    user = await db.get(User, uuid.UUID(held["user"]))
+    if user is None or not user.is_active or not auth_service.client_accepts(client, user):
+        return None
+    if await is_session_revoked(redis, user_id=str(user.id), issued_at=held["created"]):
+        await end_sso(redis, token or "")
+        return None
+    if await mfa_service.second_factor_required(db, user) and not {"otp", "rc"} & set(held["amr"]):
+        return None
+    try:
+        claims = await auth_service.claims_for_sign_in(db, user=user)
+    except auth_service.AuthenticationError:
+        return None
+    bound = uuid.UUID(held["bound"]) if held["bound"] else None
+    # auth_time stays the time of the real sign-in, so a product can tell how old the password check is.
+    return await issue_code(redis, txn, user=user, amr=held["amr"], claims=claims, bound=bound,
+                            auth_time=held["auth_time"])
+
+
 # ── code ──────────────────────────────────────────────────────────────────────
 
 def _code_key(code: str) -> str:
@@ -152,6 +287,7 @@ def _code_key(code: str) -> str:
 
 async def issue_code(
     redis: Redis, txn: Transaction, *, user: User, amr: list[str], claims: dict | None, bound: uuid.UUID | None,
+    auth_time: int | None = None,
 ) -> str:
     """Single-use, 60 seconds, bound to the client, the return address and the PKCE challenge. Holds the account id
     and how it signed in, nothing else."""
@@ -159,7 +295,7 @@ async def issue_code(
     payload = {
         "user": str(user.id), "client": txn.client_id, "redirect_uri": txn.redirect_uri,
         "challenge": txn.code_challenge, "nonce": txn.nonce, "amr": amr,
-        "auth_time": int(datetime.now(UTC).timestamp()),
+        "auth_time": auth_time if auth_time is not None else int(datetime.now(UTC).timestamp()),
         "tenant": str(claims["tenant_id"]) if claims and claims.get("tenant_id") else None,
         "bound": str(bound) if bound else None,
     }
@@ -177,16 +313,13 @@ def _pkce_matches(verifier: str, challenge: str) -> bool:
 
 
 async def exchange_code(
-    db: AsyncSession, redis: Redis, *, client_id: str, code: str, redirect_uri: str, code_verifier: str,
+    db: AsyncSession, redis: Redis, *, client: OAuthClient, code: str, redirect_uri: str, code_verifier: str,
     user_agent: str | None, ip_address: str | None,
 ) -> dict:
     """Tokens for a code. Every failure is `invalid_grant` (one answer for unknown, used, expired, mismatched)."""
     grant = OidcError("invalid_grant", "the code is invalid, used or expired")
     if not _VERIFIER.match(code_verifier or ""):
         raise grant
-    client = await get_client(db, client_id)
-    if client is None:
-        raise OidcError("invalid_client", "unknown client")
     try:
         raw = await redis.getdel(_code_key(code))
     except RedisError as exc:
@@ -200,8 +333,10 @@ async def exchange_code(
     ):
         raise grant
     user = await db.get(User, uuid.UUID(payload["user"]))
-    if user is None or not user.is_active:
+    if user is None or not user.is_active or not auth_service.client_accepts(client, user):
         raise grant
+    if await mfa_service.second_factor_required(db, user) and not {"otp", "rc"} & set(payload["amr"]):
+        raise grant  # a code issued without the required second factor is never exchanged
     try:
         claims = await auth_service.claims_for_sign_in(db, user=user)
     except auth_service.AuthenticationError as exc:

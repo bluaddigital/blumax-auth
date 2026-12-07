@@ -51,3 +51,33 @@ def second_factor(txn_id: str, challenge: str, product: str, *, error: str | Non
 
 def message(title: str, text: str) -> str:
     return _page(title, f"<h1>{escape(title)}</h1><p class=sub>{escape(text)}</p>")
+
+
+def enrol(txn_id: str, ticket: str, product: str, secret: str, uri: str, *, error: str | None = None) -> str:
+    err = f"<p class=err role=alert>{escape(error)}</p>" if error else ""
+    return _page("Set up a second factor", (
+        f"<h1>Set up a second factor</h1><p class=sub>{escape(product)} requires one for this account.</p>"
+        "<p class=sub>In an authenticator app choose &ldquo;enter a setup key&rdquo; and type this key "
+        "(or open the link on this device), then enter the 6-digit code it shows.</p>"
+        f"<p><strong style='letter-spacing:1px;word-break:break-all'>{escape(secret)}</strong></p>"
+        f"<p><a href='{escape(uri, quote=True)}'>Open in an authenticator app</a></p>"
+        "<form method=post action='/oauth/authorize/enrol'>"
+        f"<input type=hidden name=txn value='{escape(txn_id, quote=True)}'>"
+        f"<input type=hidden name=ticket value='{escape(ticket, quote=True)}'>"
+        "<label for=c>6-digit code</label>"
+        "<input id=c name=code inputmode=numeric autocomplete=one-time-code required autofocus>"
+        f"<button type=submit>Turn on</button>{err}</form>"
+    ))
+
+
+def recovery_codes(txn_id: str, ticket: str, product: str, codes: list[str]) -> str:
+    items = "".join(f"<li><code>{escape(c)}</code></li>" for c in codes)
+    return _page("Save your recovery codes", (
+        f"<h1>Save your recovery codes</h1><p class=sub>For {escape(product)}. Each works once if you lose your "
+        "device. They are shown only now.</p>"
+        f"<ul style='padding-left:20px;line-height:1.8'>{items}</ul>"
+        "<form method=post action='/oauth/authorize/enrolled'>"
+        f"<input type=hidden name=txn value='{escape(txn_id, quote=True)}'>"
+        f"<input type=hidden name=ticket value='{escape(ticket, quote=True)}'>"
+        "<button type=submit>I have saved them &mdash; continue</button></form>"
+    ))

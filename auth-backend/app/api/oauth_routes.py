@@ -6,6 +6,7 @@ no-store and a locked-down Content-Security-Policy.
 from __future__ import annotations
 
 import re
+import time
 import uuid
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
@@ -20,14 +21,18 @@ from app.api.deps import get_db, get_redis
 from app.core.config import settings
 from app.core.mfa_keys import SecondFactorUnavailable
 from app.core.rate_limit import RateLimitExceeded, check_rate_limit
+from app.core.security import verify_password_constant_time_async
 from app.core.session_revocation import revoke_session
+from app.models.oauth_client import OAuthClient
 from app.models.session import AuthSession
-from app.services import auth_service, oidc_service, records, session_service
+from app.models.user import User
+from app.services import auth_service, mfa_service, oidc_service, records, session_service
 
 logger = structlog.get_logger(__name__)
 oauth_router = APIRouter(tags=["oauth"])
 
 _BROWSER_COOKIE = "oidc_browser"
+_SSO_COOKIE = "oidc_sso"
 _FORM_LIMIT = 8192
 _DIGITS = re.compile(r"^\d{6}$")
 
@@ -88,6 +93,22 @@ def _set_browser(response: Response, value: str) -> None:
     )
 
 
+def _set_sso(response: Response, value: str) -> None:
+    # Only the authorize/logout endpoints ever need it. HttpOnly, never readable by a page; Lax so it is sent when a
+    # product sends the browser here, and not on a cross-site form post.
+    response.set_cookie(
+        _SSO_COOKIE, value, max_age=settings.OIDC_SSO_TTL_SECONDS, path="/oauth", httponly=True,
+        secure=settings.ENVIRONMENT != "development", samesite="lax",
+    )
+
+
+def _clear_sso(response: Response) -> Response:
+    response.delete_cookie(
+        _SSO_COOKIE, path="/oauth", httponly=True, secure=settings.ENVIRONMENT != "development", samesite="lax",
+    )
+    return response
+
+
 _EXPIRED = "This sign-in has expired. Go back to the application and start again."
 _FAILED = "Sign-in failed. Check your username and password, or ask your organisation's administrator."
 
@@ -106,13 +127,14 @@ async def authorize(
     response_type: str = Query("", max_length=32), scope: str = Query("", max_length=200),
     state: str | None = Query(None), nonce: str | None = Query(None),
     code_challenge: str = Query("", max_length=128), code_challenge_method: str = Query("", max_length=16),
+    prompt: str | None = Query(None, max_length=32),
     db: AsyncSession = Depends(get_db), redis: Redis = Depends(get_redis),
 ) -> Response:
     if not await _throttle(redis, request, "oauth-authorize"):
         return _page(pages.message("Try again later", "Too many requests."), 429)
     try:
         txn, client = await oidc_service.begin(
-            db, redis, client_id=client_id, redirect_uri=redirect_uri, response_type=response_type, scope=scope,
+            db, client_id=client_id, redirect_uri=redirect_uri, response_type=response_type, scope=scope,
             state=state, nonce=nonce, code_challenge=code_challenge, code_challenge_method=code_challenge_method,
         )
     except oidc_service.UnsafeRequest:
@@ -120,6 +142,19 @@ async def authorize(
         return _page(pages.message("Cannot sign in", "This request is not valid."), 400)
     except oidc_service.OidcError as exc:
         return _back(redirect_uri, error=exc.code, error_description=exc.description, state=state)
+    prompts = set((prompt or "").split())
+    if "none" in prompts and len(prompts) > 1:
+        return _back(redirect_uri, error="invalid_request", error_description="prompt=none stands alone", state=state)
+    if settings.OIDC_SSO_ENABLED and "login" not in prompts:
+        code = await oidc_service.continue_from_sso(db, redis, txn, client, request.cookies.get(_SSO_COOKIE))
+        if code is not None:
+            return _back(redirect_uri, code=code, state=state)
+    if "none" in prompts:
+        # No page may be shown and there is no sign-in session to continue: the product is told to ask the person
+        # (OIDC Core 3.1.2.6). Nothing was stored.
+        return _back(redirect_uri, error="login_required", error_description="sign in is needed", state=state)
+    try:
+        await oidc_service.store_transaction(redis, txn)
     except oidc_service.OidcUnavailable:
         return _page(pages.message("Try again later", "Sign-in is not available right now."), 503)
     response = _page(pages.sign_in(txn.id, client.name), form_target=_origin(redirect_uri))
@@ -131,9 +166,20 @@ async def _transaction(request: Request, redis: Redis, form: dict[str, str]):
     return await oidc_service.load_transaction(redis, form.get("txn", ""), request.cookies.get(_BROWSER_COOKIE))
 
 
-async def _finish(redis: Redis, db: AsyncSession, txn, *, user, amr, claims, bound) -> Response:
-    code = await oidc_service.issue_code(redis, txn, user=user, amr=amr, claims=claims, bound=bound)
-    return _back(txn.redirect_uri, code=code, state=txn.state)
+async def _finish(request: Request, redis: Redis, db: AsyncSession, txn, *, user, amr, claims, bound) -> Response:
+    auth_time = int(time.time())
+    code = await oidc_service.issue_code(redis, txn, user=user, amr=amr, claims=claims, bound=bound, auth_time=auth_time)
+    response = _back(txn.redirect_uri, code=code, state=txn.state)
+    if settings.OIDC_SSO_ENABLED:
+        try:
+            token = await oidc_service.start_sso(
+                redis, user=user, amr=amr, auth_time=auth_time, claims=claims, bound=bound,
+                replacing=request.cookies.get(_SSO_COOKIE),
+            )
+            _set_sso(response, token)
+        except oidc_service.OidcUnavailable:
+            logger.warning("oidc.sso_not_started")  # this sign-in still works; the next page just asks again
+    return response
 
 
 @oauth_router.post("/oauth/authorize/signin")
@@ -157,12 +203,20 @@ async def sign_in(
                                    username=username), 429, form_target=target)
     try:
         verified = await auth_service.verify_password(db, redis, identifier=username, password=password)
+        if not auth_service.client_accepts(client, verified.user):
+            raise auth_service.AuthenticationError("This account does not sign in here")
         await auth_service.stop_for_second_factor(db, redis, user=verified.user, requested_tenant_id=None)
         await db.commit()  # keeps a re-hashed password
         await auth_service.clear_failures(redis, verified.failure_key)
-        return await _finish(redis, db, txn, user=verified.user, amr=["pwd"], claims=verified.claims, bound=None)
+        return await _finish(request, redis, db, txn, user=verified.user, amr=["pwd"], claims=verified.claims, bound=None)
     except auth_service.SecondFactorRequired as exc:
         return _page(pages.second_factor(txn.id, exc.challenge, client.name), form_target=target)
+    except auth_service.SecondFactorEnrolmentRequired:
+        await auth_service.clear_failures(redis, verified.failure_key)
+        enrolment = await mfa_service.begin_totp_signed_in(db, verified.user)
+        ticket = await oidc_service.start_ticket(redis, txn, verified.user)
+        return _page(pages.enrol(txn.id, ticket, client.name, enrolment.secret, enrolment.otpauth_uri),
+                     form_target=target)
     except auth_service.AccountLoginThrottledError:
         return _page(pages.sign_in(txn.id, client.name, error="Too many attempts. Wait and try again.",
                                    username=username), 429, form_target=target)
@@ -196,7 +250,10 @@ async def second_factor(
             db, redis, challenge=challenge,
             code=code if _DIGITS.match(code) else None, recovery_code=None if _DIGITS.match(code) else code,
         )
-        return await _finish(redis, db, txn, user=user, amr=amr, claims=claims, bound=bound)
+        # The code was just spent (authenticator step recorded, or recovery code marked used): keep that BEFORE a
+        # sign-in code is issued, or the same code could be used again (found by the staging browser test, 6 Dec).
+        await db.commit()
+        return await _finish(request, redis, db, txn, user=user, amr=amr, claims=claims, bound=bound)
     except auth_service.AccountLoginThrottledError:
         return _page(pages.message("Too many attempts", "Sign in again after a few minutes."), 429)
     except auth_service.AuthenticationError as exc:
@@ -216,6 +273,17 @@ def _token_error(code: str, description: str, status_code: int = 400) -> JSONRes
     )
 
 
+async def _authenticate_client(db: AsyncSession, client_id: str, secret: str) -> OAuthClient:
+    """A confidential client (a portal's own server) must present its secret; a public one is held to PKCE alone.
+    Returns the client so the rest of the request does not read it again."""
+    client = await oidc_service.get_client(db, client_id)
+    if client is None:
+        raise oidc_service.OidcError("invalid_client", "unknown client")
+    if client.secret_hash is not None and not await verify_password_constant_time_async(secret, client.secret_hash):
+        raise oidc_service.OidcError("invalid_client", "client authentication failed")
+    return client
+
+
 @oauth_router.post("/oauth/token")
 async def token(
     request: Request, db: AsyncSession = Depends(get_db), redis: Redis = Depends(get_redis),
@@ -225,16 +293,14 @@ async def token(
     form = await _form(request)
     grant, client_id = form.get("grant_type"), form.get("client_id", "")
     try:
+        client = await _authenticate_client(db, client_id, form.get("client_secret", ""))
         if grant == "authorization_code":
             body = await oidc_service.exchange_code(
-                db, redis, client_id=client_id, code=form.get("code", ""), redirect_uri=form.get("redirect_uri", ""),
+                db, redis, client=client, code=form.get("code", ""), redirect_uri=form.get("redirect_uri", ""),
                 code_verifier=form.get("code_verifier", ""), user_agent=request.headers.get("user-agent"),
                 ip_address=_ip(request),
             )
         elif grant == "refresh_token":
-            client = await oidc_service.get_client(db, client_id)
-            if client is None:
-                raise oidc_service.OidcError("invalid_client", "unknown client")
             try:
                 access, refresh = await auth_service.refresh(
                     db, refresh_token=form.get("refresh_token", ""), redis=redis, client_id=client.client_id,
@@ -256,6 +322,7 @@ async def token(
 
 @oauth_router.get("/oauth/logout")
 async def logout(
+    request: Request,
     id_token_hint: str = Query("", max_length=4000), post_logout_redirect_uri: str | None = Query(None, max_length=2000),
     state: str | None = Query(None, max_length=512),
     db: AsyncSession = Depends(get_db), redis: Redis = Depends(get_redis),
@@ -266,6 +333,20 @@ async def logout(
     client = await oidc_service.get_client(db, str(hint["aud"])) if hint else None
     if hint is None or client is None:
         return _page(pages.message("Sign-out", "You are signed out of this application."))
+    response = await _end_session(db, redis, hint, client, post_logout_redirect_uri, state)
+    # The browser's sign-in session ends with it, or the next silent sign-in would bring the person straight back.
+    # Only when the id_token is for the same account: a link on another site cannot sign someone else out.
+    held = await oidc_service.peek_sso(redis, request.cookies.get(_SSO_COOKIE))
+    if held is not None and held["user"] == str(hint["sub"]):
+        await oidc_service.end_sso(redis, request.cookies.get(_SSO_COOKIE, ""))
+        _clear_sso(response)
+    return response
+
+
+async def _end_session(
+    db: AsyncSession, redis: Redis, hint: dict, client: OAuthClient,
+    post_logout_redirect_uri: str | None, state: str | None,
+) -> Response:
     try:
         sid = uuid.UUID(str(hint["sid"]))
     except ValueError:
@@ -281,3 +362,59 @@ async def logout(
             _with_query(post_logout_redirect_uri, state=state), status_code=303, headers=_headers(),
         )
     return _page(pages.message("Signed out", "You have been signed out."))
+
+
+@oauth_router.post("/oauth/authorize/enrol")
+async def enrol(
+    request: Request, db: AsyncSession = Depends(get_db), redis: Redis = Depends(get_redis),
+) -> Response:
+    """Turns on the second factor an account must have, then shows its recovery codes once."""
+    form = await _form(request)
+    try:
+        txn = await _transaction(request, redis, form)
+        client = await oidc_service.get_client(db, txn.client_id) if txn is not None else None
+        if txn is None or client is None:
+            return _page(pages.message("Sign-in expired", _EXPIRED), 400)
+        ticket, target = form.get("ticket", ""), _origin(txn.redirect_uri)
+        if not await _throttle(redis, request, "login-factor"):
+            return _page(pages.message("Try again later", "Too many attempts."), 429)
+        user_id = await oidc_service.load_ticket(redis, ticket, txn, stage="pending", count_try=True)
+        user = await db.get(User, user_id) if user_id is not None else None
+        if user is None or not user.is_active:
+            return _page(pages.message("Sign-in expired", _EXPIRED), 400)
+        pending = await mfa_service.pending_enrolment(db, user)
+        if pending is None:
+            return _page(pages.message("Sign-in expired", _EXPIRED), 400)
+        try:
+            codes = await mfa_service.confirm_totp(db, user, factor_id=pending.factor_id, code=form.get("code", ""))
+        except mfa_service.WrongCode:
+            return _page(pages.enrol(txn.id, ticket, client.name, pending.secret, pending.otpauth_uri,
+                                     error="That code is not valid."), 401, form_target=target)
+        await oidc_service.advance_ticket(redis, ticket)
+        return _page(pages.recovery_codes(txn.id, ticket, client.name, codes), form_target=target)
+    except (SecondFactorUnavailable, oidc_service.OidcUnavailable):
+        return _page(pages.message("Try again later", "Sign-in is not available right now."), 503)
+
+
+@oauth_router.post("/oauth/authorize/enrolled")
+async def enrolled(
+    request: Request, db: AsyncSession = Depends(get_db), redis: Redis = Depends(get_redis),
+) -> Response:
+    """The person has saved the recovery codes: the sign-in continues, with the second factor on its record."""
+    form = await _form(request)
+    try:
+        txn = await _transaction(request, redis, form)
+        if txn is None:
+            return _page(pages.message("Sign-in expired", _EXPIRED), 400)
+        ticket = form.get("ticket", "")
+        user_id = await oidc_service.load_ticket(redis, ticket, txn, stage="confirmed", count_try=False)
+        user = await db.get(User, user_id) if user_id is not None else None
+        if user is None or not user.is_active:
+            return _page(pages.message("Sign-in expired", _EXPIRED), 400)
+        claims = await auth_service.claims_for_sign_in(db, user=user)
+        await oidc_service.use_ticket(redis, ticket)
+        return await _finish(request, redis, db, txn, user=user, amr=["pwd", "otp"], claims=claims, bound=None)
+    except auth_service.AuthenticationError:
+        return _page(pages.message("Cannot sign in", _FAILED), 403)
+    except oidc_service.OidcUnavailable:
+        return _page(pages.message("Try again later", "Sign-in is not available right now."), 503)

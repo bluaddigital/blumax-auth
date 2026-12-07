@@ -55,7 +55,7 @@ async def mint_code_on_behalf(
         # nothing about which identities exist to a caller probing ids.
         raise SsoError("User not found or inactive")
 
-    if await mfa_service.has_second_factor(db, user.id):
+    if await mfa_service.has_second_factor(db, user.id) or await mfa_service.second_factor_required(db, user):
         # A service vouching for someone would walk round their second factor.
         raise SsoError("User signs in with a second factor")
 
@@ -107,6 +107,10 @@ async def consume_code_public(
 
     user = await db.get(User, uuid.UUID(payload.user_id))
     if user is None or not user.is_active:
+        raise SsoError("Invalid or expired code")
+
+    if await mfa_service.second_factor_required(db, user):
+        # This path starts a refreshable session without proof of a second factor.
         raise SsoError("Invalid or expired code")
 
     pair = await auth_service.issue_session(db, user=user, claims=None, amr=["sso"], event_type="sign_in_sso")

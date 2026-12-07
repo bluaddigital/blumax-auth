@@ -2,6 +2,32 @@
 
 Started with 0.5.2; earlier releases are described in their tag commits (`git log v0.5.1`).
 
+## auth-backend: platform administrators, second-factor policy, server-side clients (unreleased)
+
+Service only. Contains migration `014` (adds columns with defaults; older code runs unchanged). **Rolling back drops the
+platform-administrator flag and every second-factor requirement.** Nothing changes until an account, an organisation or a
+client is set up.
+
+- **Platform administrators are a platform-level scope**, not tenant accounts: `users.is_platform_admin` (the database
+  refuses one with a tenant), token carries `adm` and no `tid`, and they sign in only through a `platform` OpenID client
+  (tenant clients refuse them and the reverse). Create one with `scripts/create_platform_admin.py` (password typed at the
+  terminal). They always need a second factor.
+- **Second-factor policy:** required of platform administrators, of any account flagged `second_factor_required`
+  (first administrators are flagged at invitation; `PUT /admin/tenants/{id}/users/{id}/second-factor-required`), and of
+  every account of an organisation with `require_second_factor` (set on `PUT /admin/tenants/{id}`; omitted = unchanged).
+  The OpenID sign-in page makes the person **set up the authenticator app and shows the recovery codes once** before the
+  sign-in finishes; a code issued without the required factor is never exchanged. The older `/auth/login` answers
+  **403 `SECOND_FACTOR_ENROLMENT_REQUIRED`**; tokens minted on Core's or a service's word are refused for such an
+  account. An owner cannot remove a required factor (an administrator's reset can; they set one up again at next sign-in).
+- **Server-side (confidential) clients:** `--confidential` registers a client with a secret (hash kept, shown once) that
+  the portal's own server presents at `/oauth/token`, so tokens need not live in the browser; `rotate-secret`.
+- **Found and closed during the staging review (6 December):** (1) Core's user sync could rewrite a platform
+  administrator's password and name; it is now refused. (2) The identity-administration API could read, disable, set
+  the password of, or reset the second factor of a platform administrator; it now answers 404 for one. (3) A session
+  that did not use a second factor kept refreshing after one became required; refresh now ends it and the person signs
+  in again. (4) The browser-direct SSO redeem started a refreshable session for such an account; it is now refused.
+- Not in this release: passkeys, a rollout schedule for other staff, back-channel logout delivery, single sign-on cookie.
+
 ## auth-backend: OpenID Connect sign-in for the products (unreleased)
 
 Service only. Contains migration `013` (adds a table and one nullable column; older code runs unchanged). Nothing uses

@@ -65,6 +65,12 @@ async def login_route(
         ) from exc
     except auth_service.SecondFactorUnreachable as exc:
         raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, "Try again shortly") from exc
+    except auth_service.SecondFactorEnrolmentRequired as exc:
+        raise HTTPException(
+            status.HTTP_403_FORBIDDEN,
+            {"error_code": "SECOND_FACTOR_ENROLMENT_REQUIRED",
+             "message": "Set up an authenticator app at your product's sign-in page"},
+        ) from exc
     except auth_service.AuthenticationError as exc:
         await _not_too_fast(started)
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, str(exc)) from exc
@@ -146,7 +152,10 @@ async def me_route(
 
 
 @jwks_router.get("/.well-known/jwks.json")
-async def jwks() -> dict:
+async def jwks(response: Response) -> dict:
+    # Five minutes: short enough that a new signing key reaches verifiers quickly (they also refetch on an unknown kid),
+    # long enough that products do not ask on every request. Found missing by the staging validation, 6 Dec.
+    response.headers["Cache-Control"] = "public, max-age=300"
     return signing_keys().jwks()
 
 
