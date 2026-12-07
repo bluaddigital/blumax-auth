@@ -34,6 +34,10 @@ class ModuleAccess:
     version: str | int | None = None
     #: 0.8.0: the clinician record this person is (module's own link), so own-patient rules work for Auth tokens.
     provider_id: uuid.UUID | None = None
+    #: 0.8.1: the module's OWN archetype for this person ("TENANT_ADMIN" | "CLINICIAN" | "VIEWER"), decided from the module's roles
+    #: (e.g. a role holding the module's admin code -> "TENANT_ADMIN"). Lets a module's existing archetype checks keep working for a
+    #: BluMax Auth token, whose own claim is ignored. None = leave the context's archetype (VIEWER for an Auth token) as it is.
+    archetype: str | None = None
 
 
 @dataclass(frozen=True)
@@ -129,7 +133,13 @@ class AuthContext:
         (`access.facility_ids`), narrowed to `active_facility_id` when given -- which must lie inside that scope, else
         the narrowing is refused with ValueError (never silently widened)."""
         facilities = access.facility_ids
-        extra = {"provider_id": access.provider_id} if access.provider_id is not None else {}
+        extra: dict = {}
+        if access.provider_id is not None:
+            extra["provider_id"] = access.provider_id
+        if access.archetype is not None:
+            if access.archetype not in ("TENANT_ADMIN", "CLINICIAN", "VIEWER"):
+                raise ValueError(f"unknown archetype {access.archetype!r}")
+            extra["archetype"] = access.archetype
         if active_facility_id is not None:
             if facilities is not None and active_facility_id not in facilities:
                 raise ValueError("active facility is outside the module's facility grant")

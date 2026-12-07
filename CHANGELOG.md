@@ -2,6 +2,12 @@
 
 Started with 0.5.2; earlier releases are described in their tag commits (`git log v0.5.1`).
 
+## blumax-auth library 0.8.1: the module's own archetype (unreleased)
+
+Additive. `ModuleAccess.archetype` (optional): the module decides the person's archetype from its own roles and
+`with_module_access` applies it, so a module's existing `ctx.archetype == "TENANT_ADMIN"` / `require_archetype` checks keep
+working for a BluMax Auth token without editing each site. Unknown values are refused (ValueError); None changes nothing.
+
 ## blumax-auth library 0.8.0: one-line wiring of module-owned authorisation (unreleased)
 
 Additive; a service that does not call `configure_module_authorizer` behaves exactly as on 0.7.0.

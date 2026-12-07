@@ -127,3 +127,16 @@ def test_bad_source_is_refused_at_registration():
     with pytest.raises(ValueError):
         blumax_auth.configure_module_authorizer(object(), source="maybe")
     reset_module_authorizer()
+
+
+async def test_the_modules_own_archetype_is_applied_and_validated(rig):
+    rig.loader.table[(rig.tenant, rig.user)] = ModuleAccess(permissions=frozenset({"x.read"}), roles=frozenset({"A"}), archetype="TENANT_ADMIN")
+
+    @rig.app.get("/arch")
+    async def arch(ctx: TenantAuth) -> dict:
+        return {"archetype": ctx.archetype}
+    assert (await rig.get("/arch")).json() == {"archetype": "TENANT_ADMIN"}
+    base = AuthContext(user_id=rig.user, tenant_id=rig.tenant, tenant_slug=None, role=None, archetype="VIEWER", facility_ids=frozenset(),
+                       person_id=None, provider_id=None, is_platform_admin=False, jti=None)
+    with pytest.raises(ValueError):
+        base.with_module_access(ModuleAccess(archetype="GOD"))
