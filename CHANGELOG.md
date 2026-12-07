@@ -2,6 +2,14 @@
 
 Started with 0.5.2; earlier releases are described in their tag commits (`git log v0.5.1`).
 
+## blumax-auth library 0.9.0: calling side of service authentication (unreleased)
+
+Additive. `AuthServiceTokenClient` asks BluMax Auth (`POST /auth/service-token/scoped`) for a short-lived token for one audience,
+one organisation and named actions, keeps it until a minute before it expires, asks Auth once per key however many callers wait
+(async `token()` and sync `token_sync()`), and separates `ServiceTokenRefused` (401/403, remembered for a few seconds) from
+`ServiceTokenUnavailable` (transient). The secret may come from a file, is never logged and is not in repr(). It does not call
+Core. The receiving side already exists (`TokenVerifier(profile="auth")`, `AuthContext.service_actions`).
+
 ## blumax-auth library 0.8.1: the module's own archetype (unreleased)
 
 Additive. `ModuleAccess.archetype` (optional): the module decides the person's archetype from its own roles and
