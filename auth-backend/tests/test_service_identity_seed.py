@@ -1,7 +1,6 @@
 """Seeding service accounts and grants from a manifest (programme step 15): dry run, idempotent, least privilege, secrets only on disk."""
 from __future__ import annotations
 
-import json
 import os
 import stat
 import uuid
@@ -48,9 +47,10 @@ async def test_apply_creates_accounts_and_grants_then_a_rerun_is_a_no_op(db_sess
 
 async def test_secrets_go_to_0600_files_that_work_and_are_never_overwritten(db_session, tmp_path, client: AsyncClient, capsys):
     await seed.apply(db_session, manifest(), [T1], secrets_dir=tmp_path, granted_by="op")
-    f = tmp_path / "billing-notify-relay.json"
-    assert stat.S_IMODE(os.stat(f).st_mode) == 0o600
-    cred = json.loads(f.read_text())
+    f = tmp_path / "billing-notify-relay.secret"
+    assert stat.S_IMODE(os.stat(f).st_mode) == 0o600 and stat.S_IMODE(os.stat(tmp_path / "billing-notify-relay.client-id").st_mode) == 0o600
+    cred = {"client_secret": f.read_text(), "client_id": (tmp_path / "billing-notify-relay.client-id").read_text()}
+    assert "{" not in cred["client_secret"] and cred["client_id"].startswith("billing-notify-relay-")   # the raw secret, as the client library reads it
     assert capsys.readouterr().out == ""                                       # nothing printed
     r = await client.post("/auth/service-token/scoped", json={"client_id": cred["client_id"], "client_secret": cred["client_secret"],
                                                               "audience": "blumax-core", "tenant_id": str(T1), "actions": ["view_patient"]})
@@ -59,12 +59,12 @@ async def test_secrets_go_to_0600_files_that_work_and_are_never_overwritten(db_s
                                                                   "audience": "blumax-core", "tenant_id": str(T2), "actions": ["view_patient"]})
     assert other.status_code == 403                                             # only the seeded tenant
     # a secret file already on disk for a NEW identity is never overwritten: refused before anything is written
-    (tmp_path / "fresh-identity.json").write_text("keep")
+    (tmp_path / "fresh-identity.secret").write_text("keep")
     before = await _counts(db_session)
     with pytest.raises(seed.ManifestError):
         await seed.apply(db_session, manifest({"name": "fresh-identity", "grants": [{"audience": "blumax-core", "actions": ["view_patient"]}]}),
                          [T1], secrets_dir=tmp_path, granted_by="op")
-    assert (tmp_path / "fresh-identity.json").read_text() == "keep" and await _counts(db_session) == before
+    assert (tmp_path / "fresh-identity.secret").read_text() == "keep" and await _counts(db_session) == before
 
 
 async def test_creating_accounts_without_a_secrets_dir_is_refused(db_session):

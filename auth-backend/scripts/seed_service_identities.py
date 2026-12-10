@@ -4,7 +4,7 @@
     python scripts/seed_service_identities.py --manifest scripts/service_identities.wave1.json --tenants-file tenants.txt
     python scripts/seed_service_identities.py --manifest ... --tenants-file tenants.txt --apply --secrets-dir /secure/dir --by <operator>
 
-New accounts' secrets go to <secrets-dir>/<name>.json (mode 0600, never overwritten). Existing accounts are never changed.
+New accounts' secrets go to <secrets-dir>/<name>.secret (raw secret) and <name>.client-id (mode 0600, never overwritten). Existing accounts are never changed.
 `--prune` also deletes grants of the manifest's identities+audiences on the given tenants that the manifest no longer lists.
 DATABASE_URL (environment/.env) decides which database, as for every script here.
 """
