@@ -268,11 +268,18 @@ def test_production_requires_distinct_high_entropy_service_keys():
                  CORE_USER_SYNC_SERVICE_KEY=same, CORE_TOKEN_MINT_SERVICE_KEY=same)
 
 
-@pytest.mark.xfail(strict=True, reason="finding SR-03: 'is_production' compares ENVIRONMENT exactly while the production guard lower-cases it")
-def test_environment_spelling_cannot_switch_off_the_production_behaviour():
-    s = Settings(_env_file=None, **BASE, ENVIRONMENT="Production",
+@pytest.mark.parametrize("spelling", ["Production", "PRODUCTION", " production ", "production"])
+def test_environment_spelling_cannot_switch_off_the_production_behaviour(spelling):
+    """SR-03 (fixed): the guard and is_production read one normalised name, so no spelling of production is development."""
+    s = Settings(_env_file=None, **BASE, ENVIRONMENT=spelling,
                  CORE_USER_SYNC_SERVICE_KEY="s" * 40, CORE_TOKEN_MINT_SERVICE_KEY="m" * 40)
-    assert s.is_production
+    assert s.is_production and s.environment_name == "production"
+
+
+@pytest.mark.parametrize("spelling", ["Production", " production "])
+def test_a_differently_spelled_production_still_refuses_the_development_keys(spelling):
+    with pytest.raises(ValidationError, match="REFUSED in production"):
+        Settings(_env_file=None, **BASE, ENVIRONMENT=spelling)
 
 
 # ── mass assignment ──────────────────────────────────────────────────────────────────────────────────────

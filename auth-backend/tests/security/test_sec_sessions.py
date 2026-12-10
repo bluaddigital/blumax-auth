@@ -158,14 +158,13 @@ async def test_login_fails_closed_not_open_when_redis_is_unreachable(client, tes
         await dead.aclose()
 
 
-# ── what an administrator's action leaves alive ───────────────────────────────────────────────────────────
+# ── what an administrator's action leaves alive (SR-01: ended by default since the fix) ───────────────────────────────────────────────────────────
 
 async def _identity_admin(client, make_service_account):
     account, secret = await make_service_account(may_manage_identities=True)
     return await service_headers(client, account, secret)
 
 
-@pytest.mark.xfail(strict=True, reason="finding SR-01: admin set-password leaves refresh rows alive once the 26 h Redis marker has expired")
 async def test_admin_password_reset_durably_ends_a_stolen_refresh_token(client, test_user, make_service_account, _fresh_redis_per_test):
     _h, _a, stolen = await signed_in(client)
     admin = await _identity_admin(client, make_service_account)
@@ -187,7 +186,6 @@ async def test_admin_password_reset_ends_refresh_rows_when_the_switch_is_on(clie
     assert (await _refresh(client, stolen)).status_code == 401
 
 
-@pytest.mark.xfail(strict=True, reason="finding SR-01: admin deactivate then re-activate brings an old refresh token back to life by default")
 async def test_deactivation_and_reactivation_does_not_resurrect_old_refresh_tokens(client, test_user, make_service_account, _fresh_redis_per_test):
     _h, _a, old = await signed_in(client)
     admin = await _identity_admin(client, make_service_account)

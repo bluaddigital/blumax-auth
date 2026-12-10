@@ -32,8 +32,8 @@ async def _refresh(client: AsyncClient, token: str) -> int:
     return (await client.post("/auth/refresh", json={"refresh_token": token})).status_code
 
 
-def test_off_by_default() -> None:
-    assert type(settings).model_fields["ADMIN_ACTIONS_END_REFRESH_SESSIONS"].default is False
+def test_on_by_default() -> None:
+    assert type(settings).model_fields["ADMIN_ACTIONS_END_REFRESH_SESSIONS"].default is True
 
 
 @pytest.mark.parametrize("on", [False, True])
