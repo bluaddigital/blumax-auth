@@ -5,7 +5,7 @@ One service account per identity (workload), one grant row per (identity, audien
   * `plan` reads the database and the manifest and returns what WOULD change; it writes nothing (this is the dry run).
   * `apply` performs exactly that plan. Re-running it is a no-op (accounts are never touched once they exist: no secret is
     rotated, no flag changed; a grant whose actions already equal the manifest is left alone).
-  * A new account's client secret is written only to a file (mode 0600, never overwritten) in `secrets_dir`; it is never returned
+  * A new account's client secret is written only to `<name>.secret` (mode 0600, never overwritten, the raw secret) in `secrets_dir`, its id to `<name>.client-id`; it is never returned
     or printed. No `secrets_dir` while accounts must be created = refused, so a secret can never be lost.
   * Grants are only ever created or updated for the tenants passed in; deleting grants that left the manifest needs `prune=True`
     and is limited to the manifest's own identities and audiences on those tenants.
@@ -125,10 +125,12 @@ async def plan(db: AsyncSession, manifest: dict, tenants: list[uuid.UUID], *, pr
 
 
 def _write_secret_file(secrets_dir: Path, name: str, client_id: str, client_secret: str) -> None:
-    path = secrets_dir / f"{name}.json"
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)       # never overwrite a secret that may be in use
-    with os.fdopen(fd, "w") as fh:
-        json.dump({"name": name, "client_id": client_id, "client_secret": client_secret}, fh)
+    """<name>.secret holds ONLY the secret (what AuthServiceTokenClient(client_secret_file=...) reads); <name>.client-id holds the id
+    (not a secret). Both mode 0600, never overwritten."""
+    for suffix, content in ((".secret", client_secret), (".client-id", client_id)):
+        fd = os.open(secrets_dir / f"{name}{suffix}", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)   # never overwrite a secret that may be in use
+        with os.fdopen(fd, "w") as fh:
+            fh.write(content)
 
 
 async def apply(db: AsyncSession, manifest: dict, tenants: list[uuid.UUID], *, secrets_dir: str | Path | None,
@@ -141,7 +143,7 @@ async def apply(db: AsyncSession, manifest: dict, tenants: list[uuid.UUID], *, s
             raise ManifestError("accounts must be created but no secrets_dir was given: a new secret would be lost")
         sd = Path(secrets_dir)
         sd.mkdir(parents=True, exist_ok=True, mode=0o700)
-        clash = [n for n in p.create_accounts if (sd / f"{n}.json").exists()]
+        clash = [n for n in p.create_accounts if (sd / f"{n}.secret").exists() or (sd / f"{n}.client-id").exists()]
         if clash:
             raise ManifestError(f"secret file(s) already exist for {clash}; refusing to overwrite")
     new_secrets: list[tuple[str, str, str]] = []
