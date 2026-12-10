@@ -218,9 +218,10 @@ class Settings(BaseSettings):
     MFA_CHALLENGE_MAX_ATTEMPTS: int = 5
     TOTP_ISSUER_NAME: str = "BluMax"
     # An administrator's deactivation and password reset (/admin/identities) end the user's access tokens through the Redis
-    # marker, but leave their refresh rows alive: an unused one works again once the marker has expired (or once the account is
-    # re-activated). True revokes the rows in the same transaction, as a user's own password change already does.
-    ADMIN_ACTIONS_END_REFRESH_SESSIONS: bool = False
+    # marker AND, by default, revoke their refresh rows in the same transaction, as a user's own password change does
+    # (security review SR-01: with the rows left alive, an unused refresh token worked again once the marker had expired,
+    # or at once after the account was re-activated). Set False only to restore the old behaviour; it is not recommended.
+    ADMIN_ACTIONS_END_REFRESH_SESSIONS: bool = True
 
     # --- Core user sync (2026-10-24) -----------------------------------------
     # This service's own `users` table is a one-way mirror of Core's --
@@ -286,7 +287,7 @@ class Settings(BaseSettings):
     def _no_dev_service_keys_in_production(self) -> Settings:
         """Production refuses to start with a missing, short or development value for the keys Core uses to push users
         and to mint tokens (identity audit 28 Nov: staging ran with these defaults). The values are never echoed."""
-        if str(self.ENVIRONMENT).strip().lower() != "production":
+        if self.environment_name != "production":
             return self
         weak = [name for name in ("CORE_USER_SYNC_SERVICE_KEY", "CORE_TOKEN_MINT_SERVICE_KEY")
                 if len(getattr(self, name) or "") < 32 or getattr(self, name) == type(self).model_fields[name].default]
@@ -299,8 +300,14 @@ class Settings(BaseSettings):
         return self.TENANT_SCOPED_IDENTITY_MODE == "on"
 
     @property
+    def environment_name(self) -> str:
+        """ENVIRONMENT normalised once (strip + lower-case), so "Production" and " production " are production
+        everywhere: the start-up guard, the dev reset-code reveal, the signing-key rule and cookie flags all use this."""
+        return str(self.ENVIRONMENT).strip().lower()
+
+    @property
     def is_production(self) -> bool:
-        return self.ENVIRONMENT == "production"
+        return self.environment_name == "production"
 
 
 settings = Settings()  # type: ignore[call-arg]

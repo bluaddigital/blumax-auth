@@ -89,7 +89,7 @@ async def _throttle(redis: Redis, request: Request, what: str) -> bool:
 def _set_browser(response: Response, value: str) -> None:
     response.set_cookie(
         _BROWSER_COOKIE, value, max_age=settings.OIDC_TRANSACTION_TTL_SECONDS, path="/oauth", httponly=True,
-        secure=settings.ENVIRONMENT != "development", samesite="lax",
+        secure=settings.environment_name != "development", samesite="lax",
     )
 
 
@@ -98,13 +98,13 @@ def _set_sso(response: Response, value: str) -> None:
     # product sends the browser here, and not on a cross-site form post.
     response.set_cookie(
         _SSO_COOKIE, value, max_age=settings.OIDC_SSO_TTL_SECONDS, path="/oauth", httponly=True,
-        secure=settings.ENVIRONMENT != "development", samesite="lax",
+        secure=settings.environment_name != "development", samesite="lax",
     )
 
 
 def _clear_sso(response: Response) -> Response:
     response.delete_cookie(
-        _SSO_COOKIE, path="/oauth", httponly=True, secure=settings.ENVIRONMENT != "development", samesite="lax",
+        _SSO_COOKIE, path="/oauth", httponly=True, secure=settings.environment_name != "development", samesite="lax",
     )
     return response
 
