@@ -144,7 +144,7 @@ class Settings(BaseSettings):
     # --- Organization-scoped service tokens (note 44, step S2) ---------------
     # Audiences a scoped token may be issued for. A grant row for any other audience is never honoured: a typo or a
     # stale grant cannot mint a token for a service nobody agreed to. Billing is the first relying service.
-    SCOPED_TOKEN_AUDIENCES: list[str] = ["blumax-billing"]
+    SCOPED_TOKEN_AUDIENCES: list[str] = ["blumax-billing", "blumax-core"]
 
     # --- SSO code exchange (Phase 5) -----------------------------------------
     # Short-lived, single-use, Redis-backed authorization code -- see

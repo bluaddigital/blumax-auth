@@ -1,0 +1,11 @@
+{
+  "version": 1,
+  "comment": "Wave 1: identities that need exactly one read code at Core (view_patient). See _reviews/auth-programme-2026-12-07/SERVICE-IDENTITY-INVENTORY.md",
+  "identities": [
+    {"name": "billing-notify-relay", "grants": [{"audience": "blumax-core", "actions": ["view_patient"]}]},
+    {"name": "appointments-notify-relay", "grants": [{"audience": "blumax-core", "actions": ["view_patient"]}]},
+    {"name": "opd-notify-relay", "grants": [{"audience": "blumax-core", "actions": ["view_patient"]}]},
+    {"name": "accounts-core-sync", "grants": [{"audience": "blumax-core", "actions": ["view_patient"]}]},
+    {"name": "ipd-patient-sync", "grants": [{"audience": "blumax-core", "actions": ["view_patient"]}]}
+  ]
+}
